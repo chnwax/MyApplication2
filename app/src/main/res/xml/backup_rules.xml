@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Legacy full-backup rules (API < 31). Exclude credentials from auto-backup. -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="secure_auth.xml"/>
+    <exclude domain="sharedpref" path="secure_auth_plain.xml"/>
+    <exclude domain="file" path="datastore/settings.preferences_pb"/>
+</full-backup-content>

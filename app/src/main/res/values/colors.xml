@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="stream_background">#FF0B1220</color>
+    <color name="stream_surface">#FF141C2B</color>
+    <color name="stream_surface2">#FF1B2638</color>
+    <color name="stream_border">#FF243049</color>
+    <color name="stream_text_primary">#FFF1F6FF</color>
+    <color name="stream_text_muted">#FF8FA3C2</color>
+    <color name="stream_accent">#FF4FC3F7</color>
+    <color name="stream_accent_dim">#FF1F6F9C</color>
+    <color name="stream_accent_soft">#FF0F2A3C</color>
+    <color name="stream_on_accent">#FF001829</color>
+    <color name="stream_error">#FFFF6B7A</color>
+    <color name="stream_good_green">#FF4CD080</color>
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+</resources>

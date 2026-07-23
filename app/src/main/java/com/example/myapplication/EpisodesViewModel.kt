@@ -1,0 +1,277 @@
+package com.example.myapplication
+
+import android.content.Context
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.work.*
+import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
+import javax.inject.Inject
+
+@HiltViewModel
+class EpisodesViewModel @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val apiService: ApiService,
+    private val downloadService: DownloadService,
+    private val settingsStore: SettingsStore,
+    private val bookmarkStore: BookmarkStore,
+    private val progressRepository: ProgressRepository,
+    private val imageStore: SeriesImageStore,
+    private val jikanService: JikanService,
+    private val bannerService: BannerService,
+    val thumbnailRepository: ThumbnailRepository
+) : ViewModel() {
+
+    val progress: StateFlow<AppProgress> = progressRepository.progress
+
+    private val _episodesScreenState = MutableStateFlow(EpisodesScreenState())
+    val episodesScreenState: StateFlow<EpisodesScreenState> = _episodesScreenState.asStateFlow()
+
+    // Szeroki banner nagłówka szczegółów — wybrany/pobrany z aktywnego źródła hero.
+    private val _banner = MutableStateFlow<String?>(null)
+    val banner: StateFlow<String?> = _banner.asStateFlow()
+
+    private val _currentEpisodeFiles = MutableStateFlow<List<String>>(emptyList())
+    val currentEpisodeFiles: StateFlow<List<String>> = _currentEpisodeFiles.asStateFlow()
+
+    private val _jikanLinkState = MutableStateFlow<JikanLinkState>(JikanLinkState.Idle)
+    val jikanLinkState: StateFlow<JikanLinkState> = _jikanLinkState.asStateFlow()
+
+    private val _posterPath = MutableStateFlow<String?>(null)
+    val posterPath: StateFlow<String?> = _posterPath.asStateFlow()
+
+    val serverUrl: StateFlow<String> = settingsStore.serverUrl
+        .stateIn(viewModelScope, SharingStarted.Eagerly, SettingsStore.DEFAULT_URL)
+
+    val localThumbs: StateFlow<Map<Int, String>> = thumbnailRepository.localThumbs
+
+    private var currentSeriesName: String = ""
+    private var rawSeasons: List<SeasonInfo> = emptyList()
+
+    init {
+        viewModelScope.launch {
+            progressRepository.progress
+                // Only rebuild the episode list when watched-status changes for the current
+                // series — not on every time-position update (which happens every ~3 s during
+                // playback and would rebuild the whole list for no visible UI change).
+                .distinctUntilChanged { old, new ->
+                    old.series[currentSeriesName]?.episodes
+                        ?.mapValues { it.value.watched } ==
+                    new.series[currentSeriesName]?.episodes
+                        ?.mapValues { it.value.watched }
+                }
+                .collect {
+                    if (currentSeriesName.isNotEmpty() && _currentEpisodeFiles.value.isNotEmpty()) {
+                        buildEpisodesUiState(currentSeriesName, _currentEpisodeFiles.value)
+                    }
+                }
+        }
+    }
+
+    fun loadEpisodes(seriesName: String) {
+        currentSeriesName = seriesName
+        thumbnailRepository.setActiveSeries(seriesName)
+        _banner.value = null
+        viewModelScope.launch {
+            val src = BannerSource.from(settingsStore.heroBannerSource.first(), BannerSource.DEFAULT_HERO)
+            _banner.value = bannerService.chosen(seriesName)
+                ?: runCatching { bannerService.fetch(seriesName, src) }.getOrNull()
+        }
+        viewModelScope.launch {
+            _posterPath.value = imageStore.getLocalPath(seriesName)
+            _episodesScreenState.update { it.copy(isLoading = true, error = null) }
+            try {
+                val url     = settingsStore.serverUrl.first()
+                val authHdr = settingsStore.authHeader.first()
+                if (_posterPath.value == null) {
+                    val p = imageStore.downloadFromServer(seriesName, url, authHdr)
+                    if (p != null) _posterPath.value = p
+                }
+                val seasons = apiService.fetchSeasons(url, seriesName, authHdr)
+                rawSeasons = seasons
+                val files = seasons.flatMap { s ->
+                    s.episodes.map { ep -> if (s.name.isEmpty()) ep else "${s.name}/$ep" }
+                }
+                _currentEpisodeFiles.value = files
+                val seasonNames = seasons.map { it.name }.filter { it.isNotEmpty() }
+                buildEpisodesUiState(seriesName, files)
+                _episodesScreenState.update { prev ->
+                    prev.copy(isLoading = false, seasons = seasonNames, selectedSeason = "")
+                }
+                autoSelectActiveSeason(seriesName, files, seasonNames)
+            } catch (e: Exception) {
+                val reason = "${e.javaClass.simpleName}: ${e.message?.take(300)}"
+                android.util.Log.e("EpisodesVM", "fetchSeasons failed: $reason")
+                val downloadedEps = downloadService.listDownloads()[seriesName]
+                if (!downloadedEps.isNullOrEmpty()) {
+                    val files = downloadedEps.map { it.filename }
+                    _currentEpisodeFiles.value = files
+                    val seasonNames = files
+                        .map { it.substringBeforeLast("/", "") }
+                        .filter { it.isNotEmpty() }
+                        .distinct()
+                    buildEpisodesUiState(seriesName, files)
+                    _episodesScreenState.update { prev ->
+                        prev.copy(isLoading = false, error = "Server error (showing downloads):\n$reason", seasons = seasonNames, selectedSeason = "")
+                    }
+                    autoSelectActiveSeason(seriesName, files, seasonNames)
+                } else {
+                    _episodesScreenState.update { it.copy(isLoading = false, error = "BŁĄD: $reason") }
+                }
+            }
+        }
+    }
+
+    fun selectSeason(seasonName: String) {
+        val all     = buildAllEpisodes(currentSeriesName, _currentEpisodeFiles.value)
+        val visible = if (seasonName.isEmpty()) all else all.filter { it.seasonName == seasonName }
+        _episodesScreenState.update { it.copy(selectedSeason = seasonName, episodes = visible) }
+    }
+
+    private fun autoSelectActiveSeason(seriesName: String, files: List<String>, seasonNames: List<String>) {
+        if (seasonNames.size <= 1) return
+        val all    = buildAllEpisodes(seriesName, files)
+        val target = seasonNames.firstOrNull { season ->
+            all.filter { it.seasonName == season }.any { !it.progress.watched }
+        } ?: return
+        _episodesScreenState.update { prev ->
+            val visible = all.filter { it.seasonName == target }
+            prev.copy(selectedSeason = target, episodes = visible)
+        }
+    }
+
+    private fun buildAllEpisodes(seriesName: String, files: List<String>): List<EpisodeUiState> {
+        val seriesProgress = progressRepository.progress.value.series[seriesName]
+        return files.mapIndexed { index, filename ->
+            val ep         = seriesProgress?.episodes?.get(index.toString()) ?: EpisodeProgress()
+            val downloaded = downloadService.isDownloaded(seriesName, filename)
+            val parts      = filename.split("/")
+            val seasonName = if (parts.size > 1) parts.dropLast(1).joinToString("/") else ""
+            val episodeFile = parts.last()
+            EpisodeUiState(
+                index         = index,
+                filename      = filename,
+                displayName   = cleanEpisodeName(episodeFile),
+                seasonName    = seasonName,
+                progress      = ep,
+                downloadState = DownloadState.Idle,
+                isDownloaded  = downloaded
+            )
+        }
+    }
+
+    private fun buildEpisodesUiState(seriesName: String, files: List<String>) {
+        val all      = buildAllEpisodes(seriesName, files)
+        val selected = _episodesScreenState.value.selectedSeason
+        val visible  = if (selected.isEmpty()) all else all.filter { it.seasonName == selected }
+        _episodesScreenState.update { it.copy(episodes = visible) }
+    }
+
+    private fun cleanEpisodeName(filename: String): String {
+        var name = filename.substringBeforeLast(".")
+        name = name.replace(Regex("^\\d{3}_"), "")
+        name = name.replace(Regex("\\[[^\\]]*\\]"), "")
+        name = name.replace(Regex("\\([0-9A-Fa-f]{8}\\)"), "")
+        name = name.replace(Regex("\\([^)]*\\)"), "")
+        name = name.replace('_', ' ')
+        name = name.replace(Regex("\\s+"), " ").trim()
+        return name.ifBlank { filename.substringBeforeLast(".") }
+    }
+
+    fun downloadEpisode(seriesName: String, episodeUiState: EpisodeUiState) {
+        val idx      = episodeUiState.index
+        val filename = episodeUiState.filename
+        updateEpisodeDownloadState(idx, DownloadState.Downloading(0f))
+        viewModelScope.launch {
+            val authHdr = settingsStore.authHeader.first()
+            enqueueDownload(seriesName, idx, filename, authHdr)
+        }
+    }
+
+    private fun enqueueDownload(seriesName: String, idx: Int, filename: String, authHdr: String?) {
+        val request = OneTimeWorkRequestBuilder<DownloadWorker>()
+            .setInputData(workDataOf(
+                DownloadWorker.KEY_BASE_URL    to serverUrl.value,
+                DownloadWorker.KEY_SERIES_NAME to seriesName,
+                DownloadWorker.KEY_FILENAME    to filename,
+                DownloadWorker.KEY_AUTH_HEADER to authHdr
+            ))
+            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+            .addTag("anime_download")
+            .build()
+
+        val wm = WorkManager.getInstance(context)
+        wm.enqueueUniqueWork("${seriesName}::${filename}", ExistingWorkPolicy.KEEP, request)
+
+        wm.getWorkInfoByIdFlow(request.id)
+            .onEach { info ->
+                when (info?.state) {
+                    WorkInfo.State.RUNNING -> {
+                        val p = info.progress.getFloat(DownloadWorker.KEY_PROGRESS, 0f)
+                        updateEpisodeDownloadState(idx, DownloadState.Downloading(p))
+                    }
+                    WorkInfo.State.SUCCEEDED -> {
+                        updateEpisodeDownloadState(idx, DownloadState.Done)
+                        buildEpisodesUiState(seriesName, _currentEpisodeFiles.value)
+                    }
+                    WorkInfo.State.FAILED, WorkInfo.State.CANCELLED ->
+                        updateEpisodeDownloadState(idx, DownloadState.Error("Download failed"))
+                    else -> {}
+                }
+            }
+            .launchIn(viewModelScope)
+    }
+
+    private fun updateEpisodeDownloadState(index: Int, state: DownloadState) {
+        _episodesScreenState.update { screen ->
+            screen.copy(episodes = screen.episodes.map { ep ->
+                if (ep.index == index) ep.copy(downloadState = state) else ep
+            })
+        }
+    }
+
+    fun requestThumb(episodeIndex: Int, seriesName: String, episodePath: String) {
+        thumbnailRepository.request(viewModelScope, episodeIndex, seriesName, episodePath, serverUrl.value)
+    }
+
+    // ── Bookmark / Jikan ──────────────────────────────────────────────────────
+
+    fun isBookmarked(seriesName: String): Boolean = bookmarkStore.isBookmarked(seriesName)
+    fun getBookmarkInfo(seriesName: String): JikanAnimeInfo? = bookmarkStore.getInfo(seriesName)
+
+    fun removeBookmark(seriesName: String) {
+        viewModelScope.launch { bookmarkStore.removeBookmark(seriesName) }
+    }
+
+    fun linkAndBookmark(seriesName: String, info: JikanAnimeInfo) {
+        viewModelScope.launch {
+            bookmarkStore.addBookmark(seriesName, info)
+            _jikanLinkState.value = JikanLinkState.Linked(info)
+            val url = info.imageUrl ?: return@launch
+            imageStore.downloadPoster(seriesName, url)
+        }
+    }
+
+    fun searchJikanForSeries(query: String) {
+        val trimmed = query.trim()
+        _jikanLinkState.value = JikanLinkState.Searching
+        viewModelScope.launch {
+            val malId = trimmed.toIntOrNull()
+            if (malId != null) {
+                val info = jikanService.fetchAnimeInfo(malId)
+                _jikanLinkState.value = if (info == null)
+                    JikanLinkState.Error("No anime found with MAL ID $malId")
+                else JikanLinkState.Results(listOf(info))
+            } else {
+                val results = jikanService.searchAnime(trimmed)
+                _jikanLinkState.value = if (results.isEmpty())
+                    JikanLinkState.Error("No results found on MyAnimeList")
+                else JikanLinkState.Results(results)
+            }
+        }
+    }
+
+    fun resetJikanLinkState() { _jikanLinkState.value = JikanLinkState.Idle }
+}

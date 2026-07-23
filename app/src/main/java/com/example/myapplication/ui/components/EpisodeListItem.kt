@@ -1,0 +1,188 @@
+package com.example.myapplication.ui.components
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.DownloadDone
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+
+import androidx.compose.ui.Alignment
+
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import com.example.myapplication.DownloadState
+import com.example.myapplication.EpisodeUiState
+import com.example.myapplication.ui.ColorAccent
+import com.example.myapplication.ui.ColorBorder
+import com.example.myapplication.ui.MonoNumber
+import com.example.myapplication.ui.ColorError
+import com.example.myapplication.ui.ColorGoodGreen
+import com.example.myapplication.ui.ColorSurface
+import com.example.myapplication.ui.ColorSurface2
+import com.example.myapplication.ui.ColorTextMuted
+import com.example.myapplication.ui.ColorTextPrimary
+
+@Composable
+fun EpisodeListItem(
+    episode: EpisodeUiState,
+    thumbUrl: String?,
+    onClick: () -> Unit,
+    onDownload: () -> Unit
+) {
+    val watched = episode.progress.watched
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(90.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (watched) ColorSurface.copy(alpha = 0.6f) else ColorSurface)
+            .clickable(onClick = onClick),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .width(160.dp)
+                .fillMaxHeight()
+                .background(ColorSurface2)
+                .alpha(if (watched) 0.5f else 1f),
+            contentAlignment = Alignment.Center
+        ) {
+            if (thumbUrl != null) {
+                AsyncImage(
+                    model              = thumbUrl,
+                    contentDescription = null,
+                    contentScale       = ContentScale.Crop,
+                    modifier           = Modifier.fillMaxSize(),
+                    colorFilter        = if (watched) ColorFilter.colorMatrix(
+                        ColorMatrix().apply { setToSaturation(0.2f) }
+                    ) else null
+                )
+            }
+            Text(
+                text       = String.format("%02d", episode.index + 1),
+                color      = if (thumbUrl != null) Color.White
+                             else if (watched) ColorTextMuted
+                             else ColorAccent,
+                fontFamily = MonoNumber,
+                fontWeight = FontWeight.Bold,
+                fontSize   = if (thumbUrl != null) 16.sp else 22.sp,
+                modifier   = if (thumbUrl != null)
+                    Modifier
+                        .align(Alignment.BottomStart)
+                        .background(Color.Black.copy(alpha = 0.5f))
+                        .padding(horizontal = 6.dp, vertical = 3.dp)
+                else Modifier
+            )
+            if (episode.progress.percentWatched > 0f && !watched) {
+                ProgressBarThin(
+                    progress = episode.progress.percentWatched,
+                    modifier = Modifier.fillMaxWidth().align(Alignment.BottomCenter)
+                )
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+                .alpha(if (watched) 0.5f else 1f)
+        ) {
+            Text(
+                text       = episode.displayName,
+                color      = if (watched) ColorTextMuted else ColorTextPrimary,
+                style      = MaterialTheme.typography.bodyMedium,
+                fontWeight = if (watched) FontWeight.Normal else FontWeight.SemiBold,
+                maxLines   = 2,
+                overflow   = TextOverflow.Ellipsis,
+                lineHeight = 18.sp
+            )
+            if (episode.seasonName.isNotEmpty()) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text  = episode.seasonName,
+                    color = ColorTextMuted,
+                    style = MaterialTheme.typography.labelSmall
+                )
+            }
+        }
+
+        if (watched) {
+            Icon(
+                Icons.Default.CheckCircle,
+                contentDescription = null,
+                tint     = ColorGoodGreen,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(Modifier.width(4.dp))
+        }
+
+        EpDownloadButton(
+            state        = episode.downloadState,
+            isDownloaded = episode.isDownloaded,
+            onDownload   = onDownload
+        )
+        Spacer(Modifier.width(4.dp))
+    }
+}
+
+@Composable
+private fun EpDownloadButton(state: DownloadState, isDownloaded: Boolean, onDownload: () -> Unit) {
+    when {
+        isDownloaded && state !is DownloadState.Downloading -> Icon(
+            Icons.Default.DownloadDone,
+            contentDescription = null,
+            tint     = ColorGoodGreen,
+            modifier = Modifier.size(20.dp)
+        )
+        state is DownloadState.Downloading -> Box(
+            modifier         = Modifier.size(34.dp).padding(6.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            CircularProgressIndicator(
+                progress    = { state.progress },
+                modifier    = Modifier.fillMaxSize(),
+                color       = ColorAccent,
+                trackColor  = ColorBorder,
+                strokeWidth = 2.dp
+            )
+        }
+        else -> IconButton(onClick = onDownload, modifier = Modifier.size(34.dp)) {
+            Icon(
+                Icons.Default.Download,
+                contentDescription = null,
+                tint     = if (state is DownloadState.Error) ColorError else ColorTextMuted,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+    }
+}

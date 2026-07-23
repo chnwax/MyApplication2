@@ -1,0 +1,310 @@
+package com.example.myapplication
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import javax.inject.Inject
+
+@HiltViewModel
+class SeriesViewModel @Inject constructor(
+    private val apiService: ApiService,
+    private val downloadService: DownloadService,
+    private val settingsStore: SettingsStore,
+    private val orderStore: SeriesOrderStore,
+    private val imageStore: SeriesImageStore,
+    private val bookmarkStore: BookmarkStore,
+    private val jikanService: JikanService,
+    private val bannerService: BannerService,
+    private val progressRepository: ProgressRepository,
+    private val thumbnailRepository: ThumbnailRepository
+) : ViewModel() {
+
+    val progress: StateFlow<AppProgress> = progressRepository.progress
+    val progressLoaded: StateFlow<Boolean> = progressRepository.isLoadedFlow
+
+    private val _seriesScreenState = MutableStateFlow(SeriesScreenState())
+    val seriesScreenState: StateFlow<SeriesScreenState> = _seriesScreenState.asStateFlow()
+
+    private val _seriesImageUrls = MutableStateFlow<Map<String, String?>>(emptyMap())
+    val seriesImageUrls: StateFlow<Map<String, String?>> = _seriesImageUrls.asStateFlow()
+
+    val serverUrl: StateFlow<String> = settingsStore.serverUrl
+        .stateIn(viewModelScope, SharingStarted.Eagerly, SettingsStore.DEFAULT_URL)
+
+    private var imageFetchJob: Job? = null
+
+    // Jikan info for hero banner (score + genres); fetched once per series name
+    private val _heroInfo = MutableStateFlow<JikanAnimeInfo?>(null)
+    val heroInfo: StateFlow<JikanAnimeInfo?> = _heroInfo.asStateFlow()
+    private var heroInfoName: String? = null
+
+    // Wybrane w ustawieniach źródła grafik
+    val heroSource: StateFlow<BannerSource> = settingsStore.heroBannerSource
+        .map { BannerSource.from(it, BannerSource.DEFAULT_HERO) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, BannerSource.DEFAULT_HERO)
+
+    val continueSource: StateFlow<BannerSource> = settingsStore.continueBannerSource
+        .map { BannerSource.from(it, BannerSource.DEFAULT_CONTINUE) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, BannerSource.DEFAULT_CONTINUE)
+
+    // Grafiki kart "Kontynuuj" (nazwa → URL) z wybranego źródła
+    private val _continueBanners = MutableStateFlow<Map<String, String?>>(emptyMap())
+    val continueBanners: StateFlow<Map<String, String?>> = _continueBanners.asStateFlow()
+    private val continueRequested = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+    fun requestContinueBanner(seriesName: String) {
+        val src = continueSource.value
+        val key = "${src.name}::$seriesName"
+        if (!continueRequested.add(key)) return
+        viewModelScope.launch {
+            val path = runCatching { bannerService.continueBanner(seriesName, src) }.getOrNull()
+            _continueBanners.value = _continueBanners.value + (seriesName to path)
+        }
+    }
+
+    // Szeroki banner hero z wybranego źródła — null gdy brak, wtedy fallback na plakat
+    private val _heroBanner = MutableStateFlow<String?>(null)
+    val heroBanner: StateFlow<String?> = _heroBanner.asStateFlow()
+
+    // false = jeszcze nie wiemy, czy jest banner → hero pokazuje shimmer zamiast
+    // plakatu (bez "mignięcia" plakat → banner przy starcie)
+    private val _heroBannerReady = MutableStateFlow(false)
+    val heroBannerReady: StateFlow<Boolean> = _heroBannerReady.asStateFlow()
+
+    // Poziome dopasowanie bannera hero (0..1) — ustawiane w pickerze po wyborze
+    private val _heroBannerOffsetX = MutableStateFlow(0.5f)
+    val heroBannerOffsetX: StateFlow<Float> = _heroBannerOffsetX.asStateFlow()
+
+    private var heroBannerSourceUsed: BannerSource? = null
+
+    // ── Picker bannerów (jak grid na PC) ──────────────────────────────────────
+    enum class PickerKind { HERO, CONTINUE, POSTER }
+
+    private val _bannerPickerFor = MutableStateFlow<String?>(null)   // nazwa serii lub null (ukryty)
+    val bannerPickerFor: StateFlow<String?> = _bannerPickerFor.asStateFlow()
+    private var pickerKind: PickerKind = PickerKind.HERO
+
+    private val _bannerPickerIsHero = MutableStateFlow(true)
+    val bannerPickerIsHero: StateFlow<Boolean> = _bannerPickerIsHero.asStateFlow()
+
+    private val _bannerOptions = MutableStateFlow<List<BannerOption>>(emptyList())
+    val bannerOptions: StateFlow<List<BannerOption>> = _bannerOptions.asStateFlow()
+
+    private val _bannerOptionsLoading = MutableStateFlow(false)
+    val bannerOptionsLoading: StateFlow<Boolean> = _bannerOptionsLoading.asStateFlow()
+
+    private fun openPicker(seriesName: String, kind: PickerKind) {
+        pickerKind = kind
+        _bannerPickerIsHero.value = kind == PickerKind.HERO
+        _bannerPickerFor.value = seriesName
+        _bannerOptions.value = emptyList()
+        _bannerOptionsLoading.value = true
+        viewModelScope.launch {
+            _bannerOptions.value = runCatching { bannerService.fetchOptions(seriesName) }.getOrDefault(emptyList())
+            _bannerOptionsLoading.value = false
+        }
+    }
+
+    fun openBannerPicker(seriesName: String)   = openPicker(seriesName, PickerKind.HERO)
+    fun openContinuePicker(seriesName: String) = openPicker(seriesName, PickerKind.CONTINUE)
+    fun openPosterPicker(seriesName: String)   = openPicker(seriesName, PickerKind.POSTER)
+
+    fun closeBannerPicker() { _bannerPickerFor.value = null }
+
+    fun chooseBanner(seriesName: String, url: String, offsetX: Float = 0.5f) {
+        when (pickerKind) {
+            PickerKind.HERO -> {
+                bannerService.setChosen(seriesName, url)
+                bannerService.setOffsetX(seriesName, offsetX)
+                if (heroInfoName == seriesName) {
+                    _heroBanner.value = url
+                    _heroBannerOffsetX.value = offsetX
+                }
+            }
+            PickerKind.CONTINUE -> {
+                // Pobierz na dysk, potem podmień na lokalną ścieżkę (fallback: URL).
+                _continueBanners.value = _continueBanners.value + (seriesName to url)
+                viewModelScope.launch {
+                    val path = bannerService.setChosenContinue(seriesName, url)
+                    if (path != null) {
+                        _continueBanners.value = _continueBanners.value + (seriesName to path)
+                    }
+                }
+            }
+            PickerKind.POSTER -> {
+                // Podmień lokalny plakat serii (kafle Biblioteki / wyniki Szukaj).
+                viewModelScope.launch {
+                    val path = imageStore.downloadPoster(seriesName, url)
+                    if (path != null) {
+                        // Ta sama ścieżka pliku co wcześniej — wymuś emisję mapy
+                        // (null → path), żeby kafle się przeładowały.
+                        _seriesImageUrls.update { it + (seriesName to null) }
+                        _seriesImageUrls.update { it + (seriesName to path) }
+                    }
+                }
+            }
+        }
+        _bannerPickerFor.value = null
+    }
+
+    init {
+        // Zmiana źródła w ustawieniach → przeładuj grafiki (hero + Kontynuuj)
+        viewModelScope.launch {
+            continueSource.collect {
+                continueRequested.clear()
+                _continueBanners.value = emptyMap()
+            }
+        }
+        viewModelScope.launch {
+            heroSource.collect { src ->
+                val name = heroInfoName ?: return@collect
+                if (heroBannerSourceUsed == src) return@collect
+                heroBannerSourceUsed = src
+                _heroBannerReady.value = false
+                _heroBanner.value = bannerService.chosen(name)
+                    ?: runCatching { bannerService.fetch(name, src) }.getOrNull()
+                _heroBannerReady.value = true
+            }
+        }
+    }
+
+    fun loadHeroInfo(seriesName: String) {
+        val src = heroSource.value
+        if (heroInfoName == seriesName && heroBannerSourceUsed == src) return
+        val sameSeries = heroInfoName == seriesName
+        heroInfoName = seriesName
+        heroBannerSourceUsed = src
+        _heroBanner.value = null
+        _heroBannerReady.value = false
+        _heroBannerOffsetX.value = bannerService.offsetX(seriesName)
+        viewModelScope.launch {
+            launch {
+                _heroBanner.value = bannerService.chosen(seriesName)
+                    ?: runCatching { bannerService.fetch(seriesName, src) }.getOrNull()
+                _heroBannerReady.value = true
+            }
+            if (sameSeries && _heroInfo.value != null) return@launch
+            val cached = withContext(Dispatchers.IO) { bookmarkStore.getInfo(seriesName) }
+            if (cached != null) {
+                _heroInfo.value = cached
+                // Stary cache sprzed pola "year" — dociągnij świeże dane w tle,
+                // żeby rok pojawił się w meta bez czyszczenia danych aplikacji.
+                if (cached.year == null) {
+                    val fresh = runCatching { jikanService.fetchAnimeInfoByName(seriesName) }.getOrNull()
+                    if (fresh != null && heroInfoName == seriesName) {
+                        _heroInfo.value = fresh
+                        bookmarkStore.cacheHeroInfo(seriesName, fresh)
+                    }
+                }
+                return@launch
+            }
+            val fetched = runCatching { jikanService.fetchAnimeInfoByName(seriesName) }.getOrNull()
+            if (fetched != null) {
+                _heroInfo.value = fetched
+                bookmarkStore.cacheHeroInfo(seriesName, fetched)
+            }
+        }
+    }
+
+    suspend fun getBookmarkedNames(): List<String> = bookmarkStore.getBookmarkedNames()
+
+    fun loadSeries() {
+        viewModelScope.launch {
+            _seriesScreenState.update { it.copy(isLoading = true, error = null) }
+            val downloaded = downloadService.listDownloads()
+            try {
+                val url        = serverUrl.value
+                val authHdr    = settingsStore.authHeader.first()
+                val serverList = apiService.fetchSeries(url, authHdr)
+                    .filter { it.name.lowercase() != "x" }
+                val serverNames = serverList.map { it.name }.toSet()
+                val localOnly   = downloaded.entries
+                    .filter { it.key !in serverNames }
+                    .map { (name, eps) -> AnimeSeriesInfo(name, eps.size) }
+                val merged  = serverList + localOnly
+                val ordered = applyCustomOrder(merged, orderStore.getOrder())
+                _seriesScreenState.update { it.copy(series = ordered, isLoading = false) }
+                fetchSeriesImages(ordered)
+                // Server reachable & list authoritative — drop thumbs/posters for
+                // series deleted on the server. NEVER do this in the catch/offline
+                // branch, or a dropped connection would wipe everything.
+                val keep = merged.map { it.name }.toSet()
+                thumbnailRepository.cleanup(keep)
+                imageStore.cleanup(keep)
+                thumbnailRepository.startPrefetchAll()
+            } catch (e: Exception) {
+                val currentSeries = _seriesScreenState.value.series
+                when {
+                    currentSeries.isNotEmpty() -> {
+                        // already have server content — don't replace on transient failure
+                        _seriesScreenState.update { it.copy(isLoading = false) }
+                    }
+                    downloaded.isNotEmpty() -> {
+                        val list = downloaded.entries.sortedBy { it.key }
+                            .map { (name, eps) -> AnimeSeriesInfo(name, eps.size) }
+                        _seriesScreenState.update { it.copy(series = list, isLoading = false, error = null) }
+                        fetchSeriesImages(list)
+                    }
+                    else -> {
+                        _seriesScreenState.update {
+                            it.copy(isLoading = false, error = "No server connection and no downloads.")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun applyCustomOrder(
+        series: List<AnimeSeriesInfo>,
+        savedOrder: List<String>
+    ): List<AnimeSeriesInfo> {
+        if (savedOrder.isEmpty()) return series
+        val map   = series.associateBy { it.name }
+        val known = savedOrder.mapNotNull { map[it] }
+        val new   = series.filter { it.name !in savedOrder }
+        return known + new
+    }
+
+    fun moveSeriesByName(fromName: String, toName: String) {
+        val current = _seriesScreenState.value.series.toMutableList()
+        val fromIdx = current.indexOfFirst { it.name == fromName }
+        val toIdx   = current.indexOfFirst { it.name == toName }
+        if (fromIdx < 0 || toIdx < 0) return
+        current.add(toIdx, current.removeAt(fromIdx))
+        _seriesScreenState.update { it.copy(series = current) }
+        viewModelScope.launch { orderStore.saveOrder(current.map { it.name }) }
+    }
+
+    fun retryMissingImages() {
+        val series = _seriesScreenState.value.series
+        if (series.isNotEmpty()) fetchSeriesImages(series)
+    }
+
+    private fun fetchSeriesImages(seriesList: List<AnimeSeriesInfo>) {
+        imageFetchJob?.cancel()
+        imageFetchJob = viewModelScope.launch {
+            _seriesImageUrls.value = seriesList.associate { it.name to imageStore.getLocalPath(it.name) }
+            val base    = serverUrl.value
+            val authHdr = settingsStore.authHeader.first()
+            val missing = seriesList.filter { imageStore.getLocalPath(it.name) == null }
+            missing.forEachIndexed { i, series ->
+                if (i > 0) delay(50L)
+                launch {
+                    val localPath = imageStore.downloadFromServer(series.name, base, authHdr)
+                        ?: run {
+                            val url = jikanService.fetchImageUrl(series.name) ?: return@launch
+                            imageStore.downloadPoster(series.name, url)
+                        } ?: return@launch
+                    _seriesImageUrls.update { it + (series.name to localPath) }
+                }
+            }
+        }
+    }
+}
