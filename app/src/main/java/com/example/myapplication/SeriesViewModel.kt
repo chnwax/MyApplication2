@@ -81,6 +81,17 @@ class SeriesViewModel @Inject constructor(
     private val _heroBannerOffsetX = MutableStateFlow(0.5f)
     val heroBannerOffsetX: StateFlow<Float> = _heroBannerOffsetX.asStateFlow()
 
+    // Pionowe dopasowanie bannera hero (0..1)
+    private val _heroBannerOffsetY = MutableStateFlow(0.5f)
+    val heroBannerOffsetY: StateFlow<Float> = _heroBannerOffsetY.asStateFlow()
+
+    // Tryb dopasowania kadru na żywo (2D) wprost na realnym hero banerze
+    private val _heroAdjustMode = MutableStateFlow(false)
+    val heroAdjustMode: StateFlow<Boolean> = _heroAdjustMode.asStateFlow()
+    private var heroAdjustName: String? = null
+    private var heroAdjustPrevX = 0.5f
+    private var heroAdjustPrevY = 0.5f
+
     private var heroBannerSourceUsed: BannerSource? = null
 
     // ── Picker bannerów (jak grid na PC) ──────────────────────────────────────
@@ -120,12 +131,22 @@ class SeriesViewModel @Inject constructor(
     fun chooseBanner(seriesName: String, url: String, offsetX: Float = 0.5f) {
         when (pickerKind) {
             PickerKind.HERO -> {
-                bannerService.setChosen(seriesName, url)
-                bannerService.setOffsetX(seriesName, offsetX)
+                // Natychmiastowy podgląd z URL; w tle pobierz na dysk i podmień na
+                // lokalną ścieżkę, żeby kolejne ładowania były bez sieci.
                 if (heroInfoName == seriesName) {
                     _heroBanner.value = url
-                    _heroBannerOffsetX.value = offsetX
                 }
+                viewModelScope.launch {
+                    val local = bannerService.setChosenHero(seriesName, url)
+                    if (heroInfoName == seriesName) _heroBanner.value = local
+                }
+                // Wejdź w tryb dopasowania 2D na żywo na realnym hero banerze.
+                heroAdjustName  = seriesName
+                heroAdjustPrevX = _heroBannerOffsetX.value
+                heroAdjustPrevY = _heroBannerOffsetY.value
+                _heroBannerOffsetX.value = 0.5f
+                _heroBannerOffsetY.value = 0.5f
+                _heroAdjustMode.value = true
             }
             PickerKind.CONTINUE -> {
                 // Pobierz na dysk, potem podmień na lokalną ścieżkę (fallback: URL).
@@ -151,6 +172,29 @@ class SeriesViewModel @Inject constructor(
             }
         }
         _bannerPickerFor.value = null
+    }
+
+    // ── Dopasowanie kadru hero na żywo (2D: pion + poziom naraz) ──────────────
+    fun updateHeroAdjust(offsetX: Float, offsetY: Float) {
+        _heroBannerOffsetX.value = offsetX.coerceIn(0f, 1f)
+        _heroBannerOffsetY.value = offsetY.coerceIn(0f, 1f)
+    }
+
+    fun saveHeroAdjust() {
+        val name = heroAdjustName
+        if (name != null) {
+            bannerService.setOffsetX(name, _heroBannerOffsetX.value)
+            bannerService.setOffsetY(name, _heroBannerOffsetY.value)
+        }
+        heroAdjustName = null
+        _heroAdjustMode.value = false
+    }
+
+    fun cancelHeroAdjust() {
+        _heroBannerOffsetX.value = heroAdjustPrevX
+        _heroBannerOffsetY.value = heroAdjustPrevY
+        heroAdjustName = null
+        _heroAdjustMode.value = false
     }
 
     init {
@@ -183,6 +227,7 @@ class SeriesViewModel @Inject constructor(
         _heroBanner.value = null
         _heroBannerReady.value = false
         _heroBannerOffsetX.value = bannerService.offsetX(seriesName)
+        _heroBannerOffsetY.value = bannerService.offsetY(seriesName)
         viewModelScope.launch {
             launch {
                 _heroBanner.value = bannerService.chosen(seriesName)

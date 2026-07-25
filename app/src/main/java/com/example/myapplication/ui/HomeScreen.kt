@@ -54,6 +54,8 @@ fun HomeScreen(
     val bannerOptions   by viewModel.bannerOptions.collectAsStateWithLifecycle()
     val bannerOptionsLoading by viewModel.bannerOptionsLoading.collectAsStateWithLifecycle()
     val heroBannerOffsetX   by viewModel.heroBannerOffsetX.collectAsStateWithLifecycle()
+    val heroBannerOffsetY   by viewModel.heroBannerOffsetY.collectAsStateWithLifecycle()
+    val heroAdjustMode      by viewModel.heroAdjustMode.collectAsStateWithLifecycle()
     val bannerPickerIsHero  by viewModel.bannerPickerIsHero.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) { viewModel.retryMissingImages() }
@@ -98,12 +100,17 @@ fun HomeScreen(
                         bannerUrl    = heroBanner,
                         bannerReady  = heroBannerReady,
                         bannerOffsetX = heroBannerOffsetX,
+                        bannerOffsetY = heroBannerOffsetY,
                         backdropPath = imageUrls[heroSeries.name],
                         info         = heroInfo,
                         progress     = progress.series[heroSeries.name],
                         onPlay       = { idx -> onSeriesPlay(heroSeries.name, idx) },
                         onEpisodes   = { onSeriesClick(heroSeries.name) },
-                        onPickBanner = { viewModel.openBannerPicker(heroSeries.name) }
+                        onPickBanner = { viewModel.openBannerPicker(heroSeries.name) },
+                        adjustMode     = heroAdjustMode,
+                        onAdjust       = viewModel::updateHeroAdjust,
+                        onAdjustSave   = viewModel::saveHeroAdjust,
+                        onAdjustCancel = viewModel::cancelHeroAdjust
                     )
                 } else {
                     Box(

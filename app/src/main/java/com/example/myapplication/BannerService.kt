@@ -56,6 +56,10 @@ class BannerService @Inject constructor(
     private val offsetPrefs by lazy {
         appContext.getSharedPreferences("banner_offset_v1", Context.MODE_PRIVATE)
     }
+    // Pionowe dopasowanie bannera hero per-seria: 0 = góra, 0.5 = środek, 1 = dół.
+    private val offsetYPrefs by lazy {
+        appContext.getSharedPreferences("banner_offset_y_v1", Context.MODE_PRIVATE)
+    }
     // Ręczny wybór grafiki karty "Kontynuuj" — odrębny od hero (jak _cw.jpg na PC).
     private val cwChoicePrefs by lazy {
         appContext.getSharedPreferences("cw_choice_v1", Context.MODE_PRIVATE)
@@ -66,6 +70,9 @@ class BannerService @Inject constructor(
     // Auto-pobrane grafiki "Kontynuuj" (nie wybrane ręcznie) — też na dysk, per źródło,
     // żeby ładować z cache zamiast z sieci przy każdym wejściu.
     private val cwCacheDir by lazy { File(appContext.cacheDir, "cw_auto").apply { mkdirs() } }
+    // Wybrany banner hero trzymamy jako plik na dysku — ładuje się natychmiast
+    // i offline, zamiast pobierać zdalny URL przez sieć przy każdym wejściu.
+    private val heroDir by lazy { File(appContext.filesDir, "hero_banners").apply { mkdirs() } }
 
     private fun key(source: BannerSource, name: String) = "${source.name}::$name"
 
@@ -81,12 +88,34 @@ class BannerService @Inject constructor(
         choicePrefs.edit().putString(animeName, url).apply()
     }
 
+    /**
+     * Pobierz wybrany banner hero na dysk i zapisz lokalną ścieżkę jako wybór
+     * (chosen). Dzięki temu następne wejścia ładują z pliku natychmiast.
+     * Fallback: zapisuje zdalny URL, gdy pobranie się nie uda.
+     */
+    suspend fun setChosenHero(animeName: String, url: String): String =
+        withContext(Dispatchers.IO) {
+            val dst = File(heroDir, "${fileKey(animeName)}.jpg")
+            val ok  = runCatching { downloadTo(url, dst) }.getOrDefault(false)
+            val stored = if (ok) dst.absolutePath else url
+            choicePrefs.edit().putString(animeName, stored).apply()
+            stored
+        }
+
     /** Poziome dopasowanie bannera hero (0..1, domyślnie środek). */
     fun offsetX(animeName: String): Float =
         offsetPrefs.getFloat(animeName, 0.5f)
 
     fun setOffsetX(animeName: String, value: Float) {
         offsetPrefs.edit().putFloat(animeName, value.coerceIn(0f, 1f)).apply()
+    }
+
+    /** Pionowe dopasowanie bannera hero (0..1, domyślnie środek). */
+    fun offsetY(animeName: String): Float =
+        offsetYPrefs.getFloat(animeName, 0.5f)
+
+    fun setOffsetY(animeName: String, value: Float) {
+        offsetYPrefs.edit().putFloat(animeName, value.coerceIn(0f, 1f)).apply()
     }
 
     /**

@@ -260,12 +260,17 @@ fun GalleryHeroCard(
     bannerUrl:    String?,          // szeroki banner z AniList (priorytet)
     bannerReady:  Boolean,          // false → shimmer (bez mignięcia plakatu)
     bannerOffsetX: Float = 0.5f,    // 0..1 — poziomy wycinek bannera (0.5 = środek)
+    bannerOffsetY: Float = 0.5f,    // 0..1 — pionowy wycinek bannera (0.5 = środek)
     backdropPath: String?,          // lokalny plakat (fallback, gdy brak bannera)
     info:         JikanAnimeInfo?,
     progress:     SeriesProgress?,
     onPlay:       (Int) -> Unit,
     onEpisodes:   () -> Unit,
-    onPickBanner: () -> Unit = {}
+    onPickBanner: () -> Unit = {},
+    adjustMode:   Boolean = false,                 // dopasowanie kadru na żywo (2D)
+    onAdjust:     (Float, Float) -> Unit = { _, _ -> },
+    onAdjustSave: () -> Unit = {},
+    onAdjustCancel: () -> Unit = {}
 ) {
     // Pełna szerokość ekranu — zaokrąglone tylko dolne rogi, obraz wchodzi
     // pod pasek statusu (bez czarnych pasków po bokach).
@@ -281,11 +286,29 @@ fun GalleryHeroCard(
         // Grafika — banner z API, a gdy go brak: lokalny plakat.
         // Dopóki nie wiemy, czy banner istnieje (bannerReady=false) → shimmer,
         // żeby plakat nie migał przed banerem przy starcie.
+        val curOffX by rememberUpdatedState(bannerOffsetX)
+        val curOffY by rememberUpdatedState(bannerOffsetY)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(0.72f)
-                .combinedClickable(onClick = onEpisodes, onLongClick = onPickBanner)
+                .then(
+                    if (adjustMode) Modifier
+                        .border(2.dp, ColorAccent)
+                        .pointerInput(Unit) {
+                            var ax = 0f; var ay = 0f
+                            detectDragGestures(
+                                onDragStart = { ax = curOffX; ay = curOffY }
+                            ) { change, drag ->
+                                change.consume()
+                                // Drag w dowolnym kierunku odsłania przeciwną część grafiki.
+                                ax = (ax - drag.x / size.width).coerceIn(0f, 1f)
+                                ay = (ay - drag.y / size.height).coerceIn(0f, 1f)
+                                onAdjust(ax, ay)
+                            }
+                        }
+                    else Modifier.combinedClickable(onClick = onEpisodes, onLongClick = onPickBanner)
+                )
         ) {
             when {
                 !bannerReady -> ShimmerPlaceholder(
@@ -295,10 +318,10 @@ fun GalleryHeroCard(
                 bannerUrl != null -> {
                     // Banner wypełnia całą kartę (bez rozmytego tła).
                     AsyncImage(
-                        model              = bannerUrl,
+                        model              = if (bannerUrl.startsWith("http")) bannerUrl else File(bannerUrl),
                         contentDescription = series.name,
                         contentScale       = ContentScale.Crop,
-                        alignment          = BiasAlignment(bannerOffsetX * 2f - 1f, 0f),
+                        alignment          = BiasAlignment(bannerOffsetX * 2f - 1f, bannerOffsetY * 2f - 1f),
                         modifier           = Modifier.fillMaxSize()
                     )
                 }
@@ -362,7 +385,8 @@ fun GalleryHeroCard(
 
         // Treść NA banerze — hero ma stałą wysokość (aspect ratio) niezależnie
         // od długości nazwy; tekst kotwiczony do dołu, grafika absorbuje różnice.
-        Column(
+        // W trybie dopasowania kadru chowamy nakładkę, żeby widzieć cały banner.
+        if (!adjustMode) Column(
             modifier = Modifier
                 .align(Alignment.BottomStart)
                 .fillMaxWidth()
@@ -482,6 +506,34 @@ fun GalleryHeroCard(
                 )
             }
         }   // ── koniec nakładki na banerze ──
+
+        // Nakładka trybu dopasowania kadru (pion + poziom naraz) na realnym hero.
+        if (adjustMode) {
+            Text(
+                text          = "Przeciągnij banner w dowolnym kierunku",
+                color         = Color.White,
+                fontFamily    = Outfit,
+                fontSize      = 12.sp,
+                fontWeight    = FontWeight.Medium,
+                modifier      = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 12.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .padding(horizontal = 14.dp, vertical = 7.dp)
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(18.dp)
+            ) {
+                GalleryChip("Wstecz", pill = true, glass = true, modifier = Modifier.weight(1f)) { onAdjustCancel() }
+                GalleryChip("Zapisz", pill = true, filled = true, modifier = Modifier.weight(1f)) { onAdjustSave() }
+            }
+        }
         }   // ── koniec Box z banerem ──
     }
 }

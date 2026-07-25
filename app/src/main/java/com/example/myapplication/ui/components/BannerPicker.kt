@@ -58,8 +58,6 @@ fun BannerPickerDialog(
     onPick:     (String, Float) -> Unit,
     onDismiss:  () -> Unit
 ) {
-    var adjustUrl by remember { mutableStateOf<String?>(null) }
-
     Dialog(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
@@ -70,26 +68,20 @@ fun BannerPickerDialog(
                 .padding(18.dp)
         ) {
             Text(
-                text       = if (adjustUrl != null) "Dopasuj banner" else "Wybierz banner",
+                text       = "Wybierz banner",
                 color      = ColorTextPrimary,
                 fontFamily = SerifDisplay,
                 fontWeight = FontWeight.Medium,
                 fontSize   = 22.sp
             )
             Text(
-                text     = if (adjustUrl != null) "Przeciągnij grafikę w lewo lub w prawo" else animeName,
+                text     = animeName,
                 color    = ColorTextMuted,
                 fontSize = 13.sp,
                 modifier = Modifier.padding(top = 2.dp, bottom = 14.dp)
             )
 
-            val currentAdjust = adjustUrl
             when {
-                currentAdjust != null -> BannerAdjustStep(
-                    url      = currentAdjust,
-                    onCancel = { adjustUrl = null },
-                    onSave   = { offsetX -> onPick(currentAdjust, offsetX) }
-                )
                 loading -> Box(
                     modifier         = Modifier.fillMaxWidth().weight(1f),
                     contentAlignment = Alignment.Center
@@ -107,76 +99,12 @@ fun BannerPickerDialog(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     items(options, key = { it.url }) { opt ->
-                        BannerOptionCard(opt) {
-                            if (adjustable) adjustUrl = opt.url
-                            else            onPick(opt.url, 0.5f)
-                        }
+                        // Hero (adjustable) dopasowuje kadr na żywo na realnym banerze
+                        // po zamknięciu dialogu; tu tylko wybór grafiki.
+                        BannerOptionCard(opt) { onPick(opt.url, 0.5f) }
                     }
                 }
             }
-        }
-    }
-}
-
-/** Krok dopasowania: podgląd w proporcji hero + poziomy drag wycinka. */
-@Composable
-private fun BannerAdjustStep(
-    url:      String,
-    onCancel: () -> Unit,
-    onSave:   (Float) -> Unit
-) {
-    // bias -1..1 (Compose BiasAlignment); zapis jako 0..1
-    var bias by remember(url) { mutableStateOf(0f) }
-
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(0.72f)
-                .clip(RoundedCornerShape(14.dp))
-                .background(ColorSurface)
-                .pointerInput(url) {
-                    detectDragGestures { change, drag ->
-                        change.consume()
-                        // Przeciąganie w prawo odsłania lewą część grafiki.
-                        bias = (bias - drag.x / size.width * 2f).coerceIn(-1f, 1f)
-                    }
-                }
-        ) {
-            AsyncImage(
-                model              = url,
-                contentDescription = null,
-                contentScale       = ContentScale.Crop,
-                alignment          = BiasAlignment(bias, 0f),
-                modifier           = Modifier.fillMaxWidth().fillMaxHeight()
-            )
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .fillMaxHeight()
-                    .background(
-                        Brush.verticalGradient(
-                            0.60f to Color.Transparent,
-                            1.00f to Color.Black.copy(alpha = 0.55f)
-                        )
-                    )
-            )
-        }
-
-        Spacer(Modifier.height(14.dp))
-
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            GalleryChip(
-                "Wstecz",
-                pill     = true,
-                modifier = Modifier.weight(1f)
-            ) { onCancel() }
-            GalleryChip(
-                "Zapisz",
-                filled   = true,
-                pill     = true,
-                modifier = Modifier.weight(1f)
-            ) { onSave((bias + 1f) / 2f) }
         }
     }
 }
