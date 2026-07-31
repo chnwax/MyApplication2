@@ -8,8 +8,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,7 +21,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.FileOutputStream
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -32,17 +32,14 @@ class ThumbnailRepository @Inject constructor(
     private val settingsStore: SettingsStore
 ) {
     @Volatile private var thumbSem = Semaphore(2)
-    // Background prefetch runs at most ONE retriever at a time so it never
-    // saturates the Pi Zero W and starve foreground requests / episode-list API.
-    private val prefetchSem = Semaphore(1)
-    private val thumbInFlight = ConcurrentHashMap<Int, Boolean>()
     private val thumbDir by lazy { File(context.filesDir, "ep_thumbs").also { it.mkdirs() } }
 
     private val repoScope  = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private var prefetchJob: Job? = null
-    // When the user opens a series, prefetch backs off for a few seconds so the
-    // foreground (visible) thumbnails and the seasons API get the Pi to themselves.
-    @Volatile private var pausePrefetchUntil = 0L
+    // User-initiated blocking bulk fetch ("Pobierz teraz" in Settings).
+    @Volatile private var fetchJob: Job? = null
+    // Startup "some thumbs missing — download?" check. Runs once per process launch.
+    @Volatile private var checkJob: Job? = null
+    @Volatile private var checkedThisLaunch = false
 
     init {
         repoScope.launch {
@@ -82,6 +79,16 @@ class ThumbnailRepository @Inject constructor(
     private val _logLines = MutableStateFlow<List<String>>(emptyList())
     val logLines: StateFlow<List<String>> = _logLines.asStateFlow()
 
+    // Blocking bulk-fetch progress — drives the full-screen loading overlay.
+    private val _fetchState = MutableStateFlow(ThumbFetchState())
+    val fetchState: StateFlow<ThumbFetchState> = _fetchState.asStateFlow()
+
+    // Startup prompt: null = no prompt; >0 = number of missing thumbnails to offer.
+    private val _missingPrompt = MutableStateFlow<Int?>(null)
+    val missingPrompt: StateFlow<Int?> = _missingPrompt.asStateFlow()
+
+    fun dismissMissingPrompt() { _missingPrompt.value = null }
+
     private fun tlog(msg: String) {
         android.util.Log.d("ThumbnailRepo", msg)
         val ts = android.text.format.DateFormat.format("HH:mm:ss", System.currentTimeMillis())
@@ -102,12 +109,9 @@ class ThumbnailRepository @Inject constructor(
     /** Reset the in-memory index when switching series (map is keyed by episode
      *  index, which is only unique within one series). Call from loadEpisodes. */
     fun setActiveSeries(series: String) {
-        // Give the just-opened series 12 s of unobstructed Pi access.
-        pausePrefetchUntil = System.currentTimeMillis() + 12_000L
         if (series == activeSeries) return
         activeSeries = series
         _localThumbs.value = emptyMap()
-        thumbInFlight.clear()
     }
 
     /** Delete cached thumbnails for series no longer present on the server. */
@@ -124,6 +128,9 @@ class ThumbnailRepository @Inject constructor(
         }
     }
 
+    /** Display-only: surface an already-cached thumbnail from disk. NEVER hits the
+     *  network — thumbnails download solely via the Settings "Pobierz teraz" action.
+     *  scope/serverUrl kept for call-site compatibility. */
     fun request(
         scope: CoroutineScope,
         episodeIndex: Int,
@@ -132,104 +139,120 @@ class ThumbnailRepository @Inject constructor(
         serverUrl: String
     ) {
         if (_localThumbs.value.containsKey(episodeIndex)) return
-        if (thumbInFlight.putIfAbsent(episodeIndex, true) != null) return
-
         val key  = safeName(episodePath).take(180)
         val file = File(seriesDir(seriesName), "$key.jpg")
-
         if (file.exists()) {
             _localThumbs.update { it + (episodeIndex to file.absolutePath) }
-            thumbInFlight.remove(episodeIndex)
-            return
         }
+    }
 
-        val streamUrl = apiService.streamUrl(serverUrl, seriesName, episodePath)
-        scope.launch(Dispatchers.IO) {
-            thumbSem.withPermit {
-                val startMs = System.currentTimeMillis()
-                try {
-                    val bmp = grabFrame(streamUrl)
-                    if (bmp != null) {
-                        FileOutputStream(file).use { bmp.compress(Bitmap.CompressFormat.JPEG, 80, it) }
-                        _localThumbs.update { it + (episodeIndex to file.absolutePath) }
-                        tlog("✓ ${shortName(episodePath)}  (${System.currentTimeMillis() - startMs}ms)")
-                    } else {
-                        tlog("✗ ${shortName(episodePath)}  timeout")
+    /** User-initiated blocking bulk fetch. Enumerates every missing thumbnail, then
+     *  downloads them with limited parallelism, publishing done/total progress to
+     *  [fetchState] so the UI can show a modal loading screen. No artificial delays —
+     *  this runs foreground because the user asked for it. Safe to call repeatedly. */
+    fun downloadMissingNow() {
+        if (fetchJob?.isActive == true) return
+        fetchJob = repoScope.launch(Dispatchers.IO) {
+            _fetchState.value = ThumbFetchState(active = true, done = 0, total = 0)
+            clearLog()
+            try {
+                val url  = settingsStore.serverUrl.first()
+                val auth = settingsStore.authHeader.first()
+
+                // 1) Enumerate missing thumbnails up front so total is known.
+                val missing = enumerateMissing(url, auth)
+                val total = missing.size
+                _fetchState.update { it.copy(total = total) }
+                tlog("— Pobieranie miniatur: $total brakujących —")
+                if (total == 0) { tlog("— Wszystkie miniatury już pobrane —"); return@launch }
+
+                // 2) Fetch with limited parallelism (thumbSem permits).
+                val doneCount = AtomicInteger(0)
+                missing.map { (seriesName, episodePath, file) ->
+                    launch {
+                        thumbSem.withPermit {
+                            if (!isActive) return@withPermit
+                            val startMs = System.currentTimeMillis()
+                            try {
+                                val streamUrl = apiService.streamUrl(url, seriesName, episodePath)
+                                val bmp = grabFrame(streamUrl)
+                                if (bmp != null) {
+                                    FileOutputStream(file).use { bmp.compress(Bitmap.CompressFormat.JPEG, 80, it) }
+                                    tlog("✓ $seriesName · ${shortName(episodePath)}  (${System.currentTimeMillis() - startMs}ms)")
+                                } else {
+                                    tlog("✗ $seriesName · ${shortName(episodePath)}  timeout")
+                                }
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                tlog("✗ $seriesName · ${shortName(episodePath)}  błąd")
+                            } finally {
+                                _fetchState.update { it.copy(done = doneCount.incrementAndGet()) }
+                            }
+                        }
                     }
-                } catch (e: Exception) {
-                    tlog("✗ ${shortName(episodePath)}  ${e.javaClass.simpleName}")
-                } finally {
-                    thumbInFlight.remove(episodeIndex)
-                }
+                }.joinAll()
+
+                tlog("— Gotowe —")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e   // cancelled by user — not a network failure
+            } catch (_: Exception) {
+                tlog("— Przerwane (brak połączenia) —")
+            } finally {
+                _fetchState.update { it.copy(active = false) }
             }
         }
     }
 
-    /** Fetch thumbnails for every episode of every series in the background.
-     *  Runs gently (one retriever at a time) and yields to foreground activity.
-     *  Cancels any in-progress prefetch first. Safe to call repeatedly. */
-    fun startPrefetchAll() {
-        // Idempotent: loadSeries() fires on every serverUrl emit. Cancelling +
-        // restarting here meant a 2nd emit a few seconds in killed the in-flight
-        // prefetch (cancellation surfaced as the bogus "brak połączenia" log).
-        // If a run is already going, let it finish instead.
-        if (prefetchJob?.isActive == true) return
-        prefetchJob = repoScope.launch(Dispatchers.IO) {
-            delay(5_000L) // let the UI and network settle after series list loads
+    /** Escape hatch: stop the blocking fetch and dismiss the overlay. */
+    fun cancelDownloadNow() {
+        fetchJob?.cancel()
+        _fetchState.update { it.copy(active = false) }
+    }
+
+    /** Walk every series/season/episode on the server and return the on-disk-missing
+     *  thumbnails as (series, episodePath, destFile). Network-bound; caller runs it off
+     *  the main thread. Series that fail to enumerate are skipped. */
+    private suspend fun enumerateMissing(url: String, auth: String?): List<Triple<String, String, File>> {
+        val out = mutableListOf<Triple<String, String, File>>()
+        val series = apiService.fetchSeries(url, auth).filter { it.name.lowercase() != "x" }
+        for (s in series) {
+            if (!repoScope.isActive) break
+            val seasons = try { apiService.fetchSeasons(url, s.name, auth) } catch (_: Exception) { continue }
+            for (season in seasons) {
+                for (episodeFile in season.episodes) {
+                    val episodePath = if (season.name.isNotEmpty()) "${season.name}/$episodeFile" else episodeFile
+                    val file = File(seriesDir(s.name), "${safeName(episodePath).take(180)}.jpg")
+                    if (!file.exists()) out.add(Triple(s.name, episodePath, file))
+                }
+            }
+        }
+        return out
+    }
+
+    /** On app entry: if any thumbnails are missing, raise [missingPrompt] with the count
+     *  so the UI can ask the user whether to download them. Runs once per launch and never
+     *  contacts the server in offline mode. */
+    fun checkMissingThumbs() {
+        if (checkedThisLaunch || checkJob?.isActive == true) return
+        checkedThisLaunch = true
+        checkJob = repoScope.launch(Dispatchers.IO) {
             try {
+                if (settingsStore.offlineNow) return@launch
                 val url  = settingsStore.serverUrl.first()
                 val auth = settingsStore.authHeader.first()
-                val series = apiService.fetchSeries(url, auth)
-                var done = 0
-                var missing = 0
-                tlog("— Prefetch start (${series.size} serii) —")
-                for (s in series.filter { it.name.lowercase() != "x" }) {
-                    if (!isActive) return@launch
-                    val seasons = try { apiService.fetchSeasons(url, s.name, auth) } catch (_: Exception) { continue }
-                    for (season in seasons) {
-                        for (episodeFile in season.episodes) {
-                            if (!isActive) return@launch
-                            val episodePath = if (season.name.isNotEmpty()) "${season.name}/$episodeFile" else episodeFile
-                            val fileKey = safeName(episodePath).take(180)
-                            val file    = File(seriesDir(s.name), "$fileKey.jpg")
-                            if (file.exists()) continue
-                            missing++
-
-                            // Back off while the user is actively browsing a series.
-                            while (System.currentTimeMillis() < pausePrefetchUntil) {
-                                if (!isActive) return@launch
-                                delay(2_000L)
-                            }
-
-                            prefetchSem.withPermit {
-                                val startMs = System.currentTimeMillis()
-                                try {
-                                    val streamUrl = apiService.streamUrl(url, s.name, episodePath)
-                                    val bmp = grabFrame(streamUrl)
-                                    if (bmp != null) {
-                                        FileOutputStream(file).use { bmp.compress(Bitmap.CompressFormat.JPEG, 80, it) }
-                                        done++
-                                        tlog("✓ ${s.name} · ${shortName(episodePath)}  (${System.currentTimeMillis() - startMs}ms)")
-                                    } else {
-                                        tlog("✗ ${s.name} · ${shortName(episodePath)}  timeout")
-                                    }
-                                } catch (e: kotlinx.coroutines.CancellationException) {
-                                    throw e
-                                } catch (_: Exception) {
-                                    tlog("✗ ${s.name} · ${shortName(episodePath)}  błąd")
-                                }
-                            }
-                            delay(500L) // gap between episodes — keep the Pi breathing
-                        }
-                    }
-                }
-                if (missing == 0) tlog("— Wszystkie miniatury już pobrane —")
-                else tlog("— Prefetch gotowy: $done nowych —")
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e   // job cancelled — not a network failure, don't mislabel
+                val missing = enumerateMissing(url, auth).size
+                if (missing > 0) _missingPrompt.value = missing
             } catch (_: Exception) {
-                tlog("— Prefetch przerwany (brak połączenia) —")
+                // No connection / server error — stay silent, don't nag the user.
             }
         }
     }
 }
+
+/** Progress of the blocking "Pobierz teraz" bulk thumbnail fetch. */
+data class ThumbFetchState(
+    val active: Boolean = false,
+    val done:   Int = 0,
+    val total:  Int = 0
+)

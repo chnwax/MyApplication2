@@ -21,6 +21,7 @@ class EpisodesViewModel @Inject constructor(
     private val imageStore: SeriesImageStore,
     private val jikanService: JikanService,
     private val bannerService: BannerService,
+    private val notificationManager: DownloadNotificationManager,
     val thumbnailRepository: ThumbnailRepository
 ) : ViewModel() {
 
@@ -180,6 +181,7 @@ class EpisodesViewModel @Inject constructor(
         return name.ifBlank { filename.substringBeforeLast(".") }
     }
 
+    // Start a fresh download OR resume a paused one (resume restarts the transfer).
     fun downloadEpisode(seriesName: String, episodeUiState: EpisodeUiState) {
         val idx      = episodeUiState.index
         val filename = episodeUiState.filename
@@ -189,6 +191,30 @@ class EpisodesViewModel @Inject constructor(
             enqueueDownload(seriesName, idx, filename, authHdr)
         }
     }
+
+    // Pause: stop the worker (frees network/battery), keep the row so the user can resume.
+    fun pauseDownload(seriesName: String, episodeUiState: EpisodeUiState) {
+        val idx      = episodeUiState.index
+        val filename = episodeUiState.filename
+        val frozen   = (currentDownloadState(idx) as? DownloadState.Downloading)?.progress ?: 0f
+        WorkManager.getInstance(context).cancelUniqueWork("${seriesName}::${filename}")
+        notificationManager.cancel(seriesName, filename)
+        updateEpisodeDownloadState(idx, DownloadState.Paused(frozen))
+    }
+
+    // Cancel: stop the worker, drop the partial file, return the row to Idle.
+    fun cancelDownload(seriesName: String, episodeUiState: EpisodeUiState) {
+        val idx      = episodeUiState.index
+        val filename = episodeUiState.filename
+        WorkManager.getInstance(context).cancelUniqueWork("${seriesName}::${filename}")
+        notificationManager.cancel(seriesName, filename)
+        downloadService.deletePartial(seriesName, filename)
+        updateEpisodeDownloadState(idx, DownloadState.Idle)
+    }
+
+    private fun currentDownloadState(index: Int): DownloadState =
+        _episodesScreenState.value.episodes.firstOrNull { it.index == index }?.downloadState
+            ?: DownloadState.Idle
 
     private fun enqueueDownload(seriesName: String, idx: Int, filename: String, authHdr: String?) {
         val request = OneTimeWorkRequestBuilder<DownloadWorker>()
@@ -209,14 +235,19 @@ class EpisodesViewModel @Inject constructor(
             .onEach { info ->
                 when (info?.state) {
                     WorkInfo.State.RUNNING -> {
-                        val p = info.progress.getFloat(DownloadWorker.KEY_PROGRESS, 0f)
-                        updateEpisodeDownloadState(idx, DownloadState.Downloading(p))
+                        // Ignore late RUNNING emissions after a user pause so they don't un-pause the UI.
+                        if (currentDownloadState(idx) !is DownloadState.Paused) {
+                            val p = info.progress.getFloat(DownloadWorker.KEY_PROGRESS, 0f)
+                            updateEpisodeDownloadState(idx, DownloadState.Downloading(p))
+                        }
                     }
                     WorkInfo.State.SUCCEEDED -> {
                         updateEpisodeDownloadState(idx, DownloadState.Done)
                         buildEpisodesUiState(seriesName, _currentEpisodeFiles.value)
                     }
-                    WorkInfo.State.FAILED, WorkInfo.State.CANCELLED ->
+                    // CANCELLED = user pause/cancel; terminal state is already set at the call site.
+                    WorkInfo.State.CANCELLED -> {}
+                    WorkInfo.State.FAILED ->
                         updateEpisodeDownloadState(idx, DownloadState.Error("Download failed"))
                     else -> {}
                 }

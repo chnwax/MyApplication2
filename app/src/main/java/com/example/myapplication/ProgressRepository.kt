@@ -54,6 +54,8 @@ internal fun mergeProgress(mem: AppProgress, srv: AppProgress): AppProgress {
 @Singleton
 class ProgressRepository @Inject constructor(
     private val firestoreService: FirestoreService,
+    private val cacheStore: ProgressCacheStore,
+    private val settingsStore: SettingsStore,
     @AppScope private val appScope: CoroutineScope
 ) {
     private val _progress = MutableStateFlow(AppProgress())
@@ -66,14 +68,24 @@ class ProgressRepository @Inject constructor(
         set(value) { field = value; _isLoaded.value = value }
 
     init {
-        // Auto-save: 15s after the last progress change, push to Firestore.
-        // Explicit saves (episode complete, player closed, app stop) still fire immediately.
+        // Local disk mirror: 2s after the last change, persist to progress.json.
+        // Runs REGARDLESS of connectivity so offline watches survive process death.
+        // cacheStore.save() is atomic and never truncates existing data to empty.
+        appScope.launch {
+            _progress
+                .drop(1)
+                .debounce(2_000)
+                .collect { snapshot -> cacheStore.save(snapshot) }
+        }
+
+        // Server auto-save: 15s after the last change, push to the Pi (deep-merge
+        // endpoint). Skipped entirely in offline mode.
         appScope.launch {
             _progress
                 .drop(1)
                 .debounce(15_000)
                 .collect { snapshot ->
-                    if (firestoreLoaded && snapshot.series.isNotEmpty()) {
+                    if (!settingsStore.offlineNow && firestoreLoaded && snapshot.series.isNotEmpty()) {
                         try { firestoreService.saveProgress(snapshot) }
                         catch (_: Exception) {}
                     }
@@ -83,6 +95,21 @@ class ProgressRepository @Inject constructor(
 
     suspend fun loadFromFirestore() {
         firestoreLoaded = false
+
+        // 1) Local disk first — instant and offline-safe. Merge so we never drop
+        //    anything already in memory or on disk.
+        cacheStore.load()?.let { disk ->
+            _progress.update { current -> mergeProgress(current, disk) }
+        }
+
+        // 2) Offline mode: never contact the server.
+        if (settingsStore.offlineNow) {
+            firestoreLoaded = true
+            return
+        }
+
+        // 3) Server merge (server is authoritative but mergeProgress guards against
+        //    an empty/failed response wiping local data).
         var success = false
         repeat(3) { attempt ->
             if (success) return@repeat
@@ -101,11 +128,17 @@ class ProgressRepository @Inject constructor(
             }
         }
         firestoreLoaded = true
+
+        // 4) Persist the merged result (server + local) back to disk.
+        cacheStore.save(_progress.value)
     }
 
     fun saveToFirestoreAsync(scope: CoroutineScope) {
-        if (!firestoreLoaded || _progress.value.series.isEmpty()) return
-        scope.launch { firestoreService.saveProgress(_progress.value) }
+        val snapshot = _progress.value
+        // Always flush to disk (offline-safe, survives process death).
+        scope.launch { cacheStore.save(snapshot) }
+        if (settingsStore.offlineNow || !firestoreLoaded || snapshot.series.isEmpty()) return
+        scope.launch { firestoreService.saveProgress(snapshot) }
     }
 
     fun progressFor(seriesName: String, epIndex: Int): EpisodeProgress =

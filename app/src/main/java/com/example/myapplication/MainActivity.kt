@@ -58,6 +58,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
@@ -88,6 +89,7 @@ import javax.inject.Inject
 class MainActivity : ComponentActivity() {
 
     @Inject lateinit var progressRepository: ProgressRepository
+    @Inject lateinit var settingsStore: SettingsStore
     private val settingsViewModel: SettingsViewModel by viewModels()
 
     // Auto Tailscale: connect on foreground when on cellular. The DISCONNECT is
@@ -114,7 +116,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         BateriaBridge.signalForeground(this)         // cancel any pending disconnect
-        if (TailscaleController.isCellular(this)) {
+        if (!settingsStore.offlineNow && TailscaleController.isCellular(this)) {
             vpnManaged = true
             TailscaleController.connect(this)
         }
@@ -152,6 +154,8 @@ private fun AppNavigation() {
     val seriesState    by seriesViewModel.seriesScreenState.collectAsStateWithLifecycle()
     val serverUrl      by seriesViewModel.serverUrl.collectAsStateWithLifecycle()
     val progressLoaded by seriesViewModel.progressLoaded.collectAsStateWithLifecycle()
+    val thumbFetch     by seriesViewModel.thumbFetch.collectAsStateWithLifecycle()
+    val missingThumbs  by seriesViewModel.missingThumbPrompt.collectAsStateWithLifecycle()
 
     // Delay lets wifiSsidFlow callback fire and serverUrl stabilize before first load.
     // LaunchedEffect restarts on each serverUrl change — intermediate URLs cancel the delay.
@@ -219,6 +223,83 @@ private fun AppNavigation() {
                 SplashScreen()
             }
         }
+
+        // Modal loading screen while the user's "Pobierz teraz" bulk fetch runs.
+        // App is unusable until missing thumbnails finish (input blocked).
+        if (thumbFetch.active) {
+            ThumbDownloadOverlay(
+                done     = thumbFetch.done,
+                total    = thumbFetch.total,
+                onCancel = { seriesViewModel.cancelThumbFetch() }
+            )
+        }
+
+        // On entry: if thumbnails are missing, ask whether to download them.
+        val missing = missingThumbs
+        if (missing != null && missing > 0 && !thumbFetch.active && !splashVisible) {
+            AlertDialog(
+                onDismissRequest = { seriesViewModel.dismissThumbPrompt() },
+                title   = { Text("Brakuje miniatur") },
+                text    = { Text("Brakuje $missing miniatur. Pobrać teraz?") },
+                confirmButton = {
+                    TextButton(onClick = { seriesViewModel.confirmThumbDownload() }) { Text("Tak") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { seriesViewModel.dismissThumbPrompt() }) { Text("Nie") }
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun ThumbDownloadOverlay(done: Int, total: Int, onCancel: () -> Unit) {
+    val fraction = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            // Swallow ALL taps so the app underneath can't be used mid-fetch.
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) {}
+            .background(
+                Brush.verticalGradient(
+                    0.00f to lerp(ColorBackground, ColorAccent, 0.30f),
+                    0.35f to lerp(ColorBackground, ColorAccent, 0.10f),
+                    0.70f to ColorBackground,
+                    1.00f to lerp(ColorBackground, ColorAccent, 0.16f)
+                )
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 40.dp)
+        ) {
+            Text(
+                text       = "Pobieranie miniatur",
+                color      = ColorTextPrimary,
+                fontFamily = SerifDisplay,
+                fontSize   = 22.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Text(
+                text     = if (total > 0) "$done / $total" else "Szukam brakujących…",
+                color    = ColorTextMuted,
+                fontSize = 14.sp
+            )
+            LinearProgressIndicator(
+                progress   = { fraction },
+                modifier   = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                color      = ColorAccent,
+                trackColor = ColorSurface2
+            )
+            TextButton(onClick = onCancel) {
+                Text("Anuluj", color = ColorTextMuted, fontSize = 13.sp)
+            }
+        }
     }
 }
 
@@ -234,6 +315,18 @@ private fun TabsScreen(
     val visibleTabs     = remember(tabCount) { allTabs.take(tabCount) }
     val pagerState      = rememberPagerState(pageCount = { tabCount })
     val scope           = rememberCoroutineScope()
+    val focusManager    = LocalFocusManager.current
+
+    // Defeat process-death restore. Two restored bits conspire to open on Search:
+    //  1) pagerState's saver restores the last-viewed page (1 = Search).
+    //  2) Compose restores focus to SearchScreen's text field, and a focused child
+    //     pulls the pager back to its page — so scrolling to 0 alone loses the race
+    //     while that field stays composed. beyondViewportPageCount = 0 (below) keeps
+    //     the off-screen Search page out of composition, so there's no field to refocus.
+    LaunchedEffect(Unit) {
+        pagerState.scrollToPage(0)
+        focusManager.clearFocus(force = true)
+    }
 
     Box(
         modifier = Modifier.fillMaxSize().background(ColorBackground)
@@ -242,7 +335,7 @@ private fun TabsScreen(
         HorizontalPager(
             state                   = pagerState,
             modifier                = Modifier.fillMaxSize(),
-            beyondViewportPageCount = 1,
+            beyondViewportPageCount = 0,   // don't precompose Search off-screen — its restored-focus field yanks the pager to it on cold start
             flingBehavior           = PagerDefaults.flingBehavior(
                 state                   = pagerState,
                 snapPositionalThreshold = 0.15f

@@ -28,6 +28,18 @@ class SeriesViewModel @Inject constructor(
     val progress: StateFlow<AppProgress> = progressRepository.progress
     val progressLoaded: StateFlow<Boolean> = progressRepository.isLoadedFlow
 
+    // Drives the modal loading overlay while the user's bulk thumbnail fetch runs.
+    val thumbFetch: StateFlow<ThumbFetchState> = thumbnailRepository.fetchState
+    fun cancelThumbFetch() = thumbnailRepository.cancelDownloadNow()
+
+    // Startup "brakuje X miniatur — pobrać?" prompt (null = brak).
+    val missingThumbPrompt: StateFlow<Int?> = thumbnailRepository.missingPrompt
+    fun dismissThumbPrompt() = thumbnailRepository.dismissMissingPrompt()
+    fun confirmThumbDownload() {
+        thumbnailRepository.dismissMissingPrompt()
+        thumbnailRepository.downloadMissingNow()
+    }
+
     private val _seriesScreenState = MutableStateFlow(SeriesScreenState())
     val seriesScreenState: StateFlow<SeriesScreenState> = _seriesScreenState.asStateFlow()
 
@@ -211,8 +223,7 @@ class SeriesViewModel @Inject constructor(
                 if (heroBannerSourceUsed == src) return@collect
                 heroBannerSourceUsed = src
                 _heroBannerReady.value = false
-                _heroBanner.value = bannerService.chosen(name)
-                    ?: runCatching { bannerService.fetch(name, src) }.getOrNull()
+                _heroBanner.value = bannerService.heroBanner(name, src)
                 _heroBannerReady.value = true
             }
         }
@@ -230,8 +241,7 @@ class SeriesViewModel @Inject constructor(
         _heroBannerOffsetY.value = bannerService.offsetY(seriesName)
         viewModelScope.launch {
             launch {
-                _heroBanner.value = bannerService.chosen(seriesName)
-                    ?: runCatching { bannerService.fetch(seriesName, src) }.getOrNull()
+                _heroBanner.value = bannerService.heroBanner(seriesName, src)
                 _heroBannerReady.value = true
             }
             if (sameSeries && _heroInfo.value != null) return@launch
@@ -263,6 +273,22 @@ class SeriesViewModel @Inject constructor(
         viewModelScope.launch {
             _seriesScreenState.update { it.copy(isLoading = true, error = null) }
             val downloaded = downloadService.listDownloads()
+
+            // Offline mode: never touch the server — show downloads only.
+            if (settingsStore.offlineMode.first()) {
+                val list = downloaded.entries.sortedBy { it.key }
+                    .map { (name, eps) -> AnimeSeriesInfo(name, eps.size) }
+                _seriesScreenState.update {
+                    it.copy(
+                        series    = list,
+                        isLoading = false,
+                        error     = if (list.isEmpty()) "Tryb offline — brak pobranych odcinków." else null
+                    )
+                }
+                fetchSeriesImages(list)
+                return@launch
+            }
+
             try {
                 val url        = serverUrl.value
                 val authHdr    = settingsStore.authHeader.first()
@@ -282,7 +308,9 @@ class SeriesViewModel @Inject constructor(
                 val keep = merged.map { it.name }.toSet()
                 thumbnailRepository.cleanup(keep)
                 imageStore.cleanup(keep)
-                thumbnailRepository.startPrefetchAll()
+                // Thumbnails no longer auto-download. On entry, check for missing ones
+                // and prompt the user (Tak/Nie); manual fetch also in Settings.
+                thumbnailRepository.checkMissingThumbs()
             } catch (e: Exception) {
                 val currentSeries = _seriesScreenState.value.series
                 when {
@@ -336,6 +364,7 @@ class SeriesViewModel @Inject constructor(
         imageFetchJob?.cancel()
         imageFetchJob = viewModelScope.launch {
             _seriesImageUrls.value = seriesList.associate { it.name to imageStore.getLocalPath(it.name) }
+            if (settingsStore.offlineMode.first()) return@launch   // no network fetch in offline mode
             val base    = serverUrl.value
             val authHdr = settingsStore.authHeader.first()
             val missing = seriesList.filter { imageStore.getLocalPath(it.name) == null }

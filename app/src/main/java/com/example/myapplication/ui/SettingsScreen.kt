@@ -82,6 +82,7 @@ fun SettingsScreen(
     val cacheClearing   by viewModel.cacheClearing.collectAsStateWithLifecycle()
     val heroSource      by viewModel.heroBannerSource.collectAsStateWithLifecycle()
     val continueSource  by viewModel.continueBannerSource.collectAsStateWithLifecycle()
+    val offlineMode     by viewModel.offlineMode.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) { viewModel.refreshCacheSize() }
     var homeInput   by remember(homeUrl)         { mutableStateOf(homeUrl) }
@@ -185,6 +186,35 @@ fun SettingsScreen(
                             val url = activeUrl.trimEnd('/') + "/manager"
                             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
                         }
+                    )
+                }
+            }
+
+            // ── Tryb offline ──────────────────────────────────────────────────
+            GalleryGroupTitle("Tryb offline", Icons.Default.WifiOff)
+            GalleryCard {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { viewModel.setOfflineMode(!offlineMode) }
+                        .padding(16.dp),
+                    verticalAlignment     = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("Nie łącz z serwerem", color = ColorTextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        Text("Używaj tylko pobranych odcinków i lokalnego postępu", color = ColorTextMuted, fontSize = 12.sp)
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(
+                        checked         = offlineMode,
+                        onCheckedChange = { viewModel.setOfflineMode(it) },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor   = Color.White,
+                            checkedTrackColor   = ColorAccent,
+                            uncheckedThumbColor = ColorTextMuted,
+                            uncheckedTrackColor = ColorSurface2
+                        )
                     )
                 }
             }
@@ -358,7 +388,7 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment     = Alignment.CenterVertically
                 ) {
-                    GalleryChip("Pobierz teraz", modifier = Modifier.weight(1f)) { viewModel.startThumbPrefetch() }
+                    GalleryChip("Pobierz teraz", modifier = Modifier.weight(1f)) { viewModel.downloadThumbsNow() }
                     GalleryChip("Wyczyść",       modifier = Modifier.weight(1f)) { viewModel.clearThumbLog() }
                 }
                 GalleryDivider()

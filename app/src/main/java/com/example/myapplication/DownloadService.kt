@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicLong
 class DownloadService(private val context: Context, private val apiService: ApiService) {
 
     companion object {
-        private const val CHUNKS = 4
+        private const val CHUNKS = 6
         private const val BUFFER = 2 * 1024 * 1024 // 2 MB
     }
 
@@ -64,6 +64,12 @@ class DownloadService(private val context: Context, private val apiService: ApiS
 
     fun deleteSeries(seriesName: String) {
         seriesDir(seriesName).deleteRecursively()
+    }
+
+    // Cancel cleanup: drop the in-flight .part temp only. Never touches a finished file.
+    fun deletePartial(seriesName: String, filename: String) {
+        val dest = localFile(seriesName, filename)
+        File(dest.parent, "${dest.name}.part").delete()
     }
 
     fun cleanupOrphanedFiles() {
@@ -128,9 +134,12 @@ class DownloadService(private val context: Context, private val apiService: ApiS
         authHeader: String? = null
     ): Result<File> = coroutineScope {
         val tempFile = File(destFile.parent, "${destFile.name}.part")
-        val chunkFiles = (0 until CHUNKS).map { File(destFile.parent, "${destFile.name}.chunk$it") }
 
         try {
+            // Preallocate the full file once so each chunk writes straight into its
+            // byte range (no per-chunk temp files, no merge/copy pass afterwards).
+            RandomAccessFile(tempFile, "rw").use { it.setLength(totalSize) }
+
             val bytesPerChunk = totalSize / CHUNKS
             val downloaded   = AtomicLong(0)
             val lastReportMs = AtomicLong(0)
@@ -152,13 +161,16 @@ class DownloadService(private val context: Context, private val apiService: ApiS
                         throw Exception("Server returned ${conn.responseCode} for range request; expected 206")
                     }
                     try {
+                        // Own handle per chunk; regions never overlap, so concurrent
+                        // writes to non-overlapping offsets of the same file are safe.
                         conn.inputStream.use { input ->
-                            FileOutputStream(chunkFiles[i]).use { out ->
+                            RandomAccessFile(tempFile, "rw").use { raf ->
+                                raf.seek(start)
                                 val buf = ByteArray(BUFFER)
                                 var n: Int
                                 while (input.read(buf).also { n = it } >= 0) {
                                     if (!isActive) return@async
-                                    out.write(buf, 0, n)
+                                    raf.write(buf, 0, n)
                                     val total = downloaded.addAndGet(n.toLong())
                                     val now  = System.currentTimeMillis()
                                     val prev = lastReportMs.get()
@@ -177,17 +189,10 @@ class DownloadService(private val context: Context, private val apiService: ApiS
             jobs.awaitAll()
 
             if (!isActive) {
-                chunkFiles.forEach { it.delete() }
+                tempFile.delete()
                 return@coroutineScope Result.failure(Exception("Cancelled"))
             }
 
-            // Merge chunks into final file
-            FileOutputStream(tempFile).use { out ->
-                chunkFiles.forEach { chunk ->
-                    chunk.inputStream().use { it.copyTo(out, BUFFER) }
-                    chunk.delete()
-                }
-            }
             if (!tempFile.renameTo(destFile)) {
                 tempFile.copyTo(destFile, overwrite = true)
                 tempFile.delete()
@@ -195,7 +200,6 @@ class DownloadService(private val context: Context, private val apiService: ApiS
             onProgress(1f)
             Result.success(destFile)
         } catch (e: Exception) {
-            chunkFiles.forEach { it.delete() }
             tempFile.delete()
             Result.failure(e)
         }

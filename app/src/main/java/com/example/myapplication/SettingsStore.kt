@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.shareIn
+import kotlinx.coroutines.launch
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
 
@@ -42,6 +43,7 @@ class SettingsStore(private val context: Context) {
         private val KEY_AUTH_USER       = stringPreferencesKey("auth_user")
         private val KEY_AUTH_PASS       = stringPreferencesKey("auth_pass")
         private val KEY_THUMB_FAST_MODE = booleanPreferencesKey("thumb_fast_mode")
+        private val KEY_OFFLINE_MODE    = booleanPreferencesKey("offline_mode")
         private val KEY_BANNER_HERO     = stringPreferencesKey("banner_source_hero")
         private val KEY_BANNER_CONTINUE = stringPreferencesKey("banner_source_continue")
         const val DEFAULT_URL           = BuildConfig.DEFAULT_SERVER_URL
@@ -217,6 +219,25 @@ class SettingsStore(private val context: Context) {
 
     suspend fun saveThumbFastMode(fast: Boolean) {
         context.dataStore.edit { prefs -> prefs[KEY_THUMB_FAST_MODE] = fast }
+    }
+
+    // ── Tryb offline ──────────────────────────────────────────────────────────
+    // When on, the app makes no server/network attempts — list, images, progress
+    // sync and Tailscale auto-connect are all skipped; only local data is used.
+
+    val offlineMode: Flow<Boolean> = context.dataStore.data
+        .map { prefs -> prefs[KEY_OFFLINE_MODE] ?: false }
+
+    // Latest value cached for hot paths that can't suspend (Activity.onStart, worker).
+    @Volatile var offlineNow: Boolean = false
+        private set
+
+    suspend fun saveOfflineMode(enabled: Boolean) {
+        context.dataStore.edit { prefs -> prefs[KEY_OFFLINE_MODE] = enabled }
+    }
+
+    init {
+        storeScope.launch { offlineMode.collect { offlineNow = it } }
     }
 
 }

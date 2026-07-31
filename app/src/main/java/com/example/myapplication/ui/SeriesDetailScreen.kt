@@ -583,7 +583,10 @@ fun SeriesDetailScreen(
                             episode    = episode,
                             thumbUrl   = localThumbs[episode.index]?.let { "file://$it" },
                             onClick    = { onEpisodeClick(episode.index) },
-                            onDownload = { viewModel.downloadEpisode(seriesName, episode) }
+                            onDownload = { viewModel.downloadEpisode(seriesName, episode) },
+                            onPause    = { viewModel.pauseDownload(seriesName, episode) },
+                            onResume   = { viewModel.downloadEpisode(seriesName, episode) },
+                            onCancel   = { viewModel.cancelDownload(seriesName, episode) }
                         )
                     }
                 }

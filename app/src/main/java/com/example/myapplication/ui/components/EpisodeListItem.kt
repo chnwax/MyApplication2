@@ -14,10 +14,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DownloadDone
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -56,7 +60,10 @@ fun EpisodeListItem(
     episode: EpisodeUiState,
     thumbUrl: String?,
     onClick: () -> Unit,
-    onDownload: () -> Unit
+    onDownload: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
+    onCancel: () -> Unit
 ) {
     val watched = episode.progress.watched
 
@@ -149,32 +156,48 @@ fun EpisodeListItem(
         EpDownloadButton(
             state        = episode.downloadState,
             isDownloaded = episode.isDownloaded,
-            onDownload   = onDownload
+            onDownload   = onDownload,
+            onPause      = onPause,
+            onResume     = onResume,
+            onCancel     = onCancel
         )
         Spacer(Modifier.width(4.dp))
     }
 }
 
 @Composable
-private fun EpDownloadButton(state: DownloadState, isDownloaded: Boolean, onDownload: () -> Unit) {
+private fun EpDownloadButton(
+    state: DownloadState,
+    isDownloaded: Boolean,
+    onDownload: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
+    onCancel: () -> Unit
+) {
     when {
-        isDownloaded && state !is DownloadState.Downloading -> Icon(
+        isDownloaded && state !is DownloadState.Downloading && state !is DownloadState.Paused -> Icon(
             Icons.Default.DownloadDone,
             contentDescription = null,
             tint     = ColorGoodGreen,
             modifier = Modifier.size(20.dp)
         )
-        state is DownloadState.Downloading -> Box(
-            modifier         = Modifier.size(34.dp).padding(6.dp),
-            contentAlignment = Alignment.Center
+        state is DownloadState.Downloading -> Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            CircularProgressIndicator(
-                progress    = { state.progress },
-                modifier    = Modifier.fillMaxSize(),
-                color       = ColorAccent,
-                trackColor  = ColorBorder,
-                strokeWidth = 2.dp
-            )
+            RingControl(state.progress, ColorAccent, Icons.Default.Pause, "Pauza", 14.dp, onPause)
+            IconButton(onClick = onCancel, modifier = Modifier.size(34.dp)) {
+                Icon(Icons.Default.Close, "Anuluj", tint = ColorTextMuted, modifier = Modifier.size(18.dp))
+            }
+        }
+        state is DownloadState.Paused -> Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            RingControl(state.progress, ColorTextMuted, Icons.Default.PlayArrow, "Wznów", 16.dp, onResume)
+            IconButton(onClick = onCancel, modifier = Modifier.size(34.dp)) {
+                Icon(Icons.Default.Close, "Anuluj", tint = ColorTextMuted, modifier = Modifier.size(18.dp))
+            }
         }
         else -> IconButton(onClick = onDownload, modifier = Modifier.size(34.dp)) {
             Icon(
@@ -184,5 +207,29 @@ private fun EpDownloadButton(state: DownloadState, isDownloaded: Boolean, onDown
                 modifier = Modifier.size(20.dp)
             )
         }
+    }
+}
+
+@Composable
+private fun RingControl(
+    progress: Float,
+    ringColor: Color,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    desc: String,
+    iconSize: androidx.compose.ui.unit.Dp,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier         = Modifier.size(34.dp).padding(6.dp).clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        CircularProgressIndicator(
+            progress    = { progress },
+            modifier    = Modifier.fillMaxSize(),
+            color       = ringColor,
+            trackColor  = ColorBorder,
+            strokeWidth = 2.dp
+        )
+        Icon(icon, desc, tint = ColorTextPrimary, modifier = Modifier.size(iconSize))
     }
 }

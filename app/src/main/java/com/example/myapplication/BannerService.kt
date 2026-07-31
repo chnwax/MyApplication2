@@ -73,6 +73,9 @@ class BannerService @Inject constructor(
     // Wybrany banner hero trzymamy jako plik na dysku — ładuje się natychmiast
     // i offline, zamiast pobierać zdalny URL przez sieć przy każdym wejściu.
     private val heroDir by lazy { File(appContext.filesDir, "hero_banners").apply { mkdirs() } }
+    // Auto-pobrane banery hero (nie wybrane ręcznie) — na dysk, per źródło,
+    // żeby ładować z cache zamiast z sieci przy każdym wejściu.
+    private val heroCacheDir by lazy { File(appContext.cacheDir, "hero_auto").apply { mkdirs() } }
 
     private fun key(source: BannerSource, name: String) = "${source.name}::$name"
 
@@ -151,6 +154,46 @@ class BannerService @Inject constructor(
         chosenContinue(animeName)?.let { return it }
         return withContext(Dispatchers.IO) {
             val dst = File(cwCacheDir, "${source.name}_${fileKey(animeName)}.jpg")
+            if (dst.exists() && dst.length() > 0L) return@withContext dst.absolutePath
+            val url = runCatching { fetch(animeName, source) }.getOrNull() ?: return@withContext null
+            val ok = runCatching { downloadTo(url, dst) }.getOrDefault(false)
+            if (ok) dst.absolutePath else url
+        }
+    }
+
+    /**
+     * Banner hero jako ścieżka/URL gotowy do wyświetlenia:
+     *  1. ręczny wybór (chosen) — lokalna ścieżka lub URL,
+     *  2. cache na dysku dla (źródło, nazwa) — jeśli plik istnieje,
+     *  3. pobranie z sieci → zapis do cache → ścieżka.
+     * Fallback: URL, gdy pobranie na dysk się nie uda; null gdy brak grafiki.
+     */
+    suspend fun heroBanner(animeName: String, source: BannerSource): String? {
+        val choice = chosen(animeName)
+        if (choice != null) {
+            // Lokalna ścieżka z pliku — gotowa od razu.
+            if (!choice.startsWith("http")) {
+                if (File(choice).exists()) return choice
+                // Plik zniknął — pobierz ponownie niżej jak zwykły wybór.
+            } else {
+                // Stary wybór zapisany jako zdalny URL — zmigruj na dysk raz,
+                // żeby kolejne wejścia były natychmiastowe i offline.
+                return withContext(Dispatchers.IO) {
+                    val dst = File(heroDir, "${fileKey(animeName)}.jpg")
+                    if (dst.exists() && dst.length() > 0L) {
+                        choicePrefs.edit().putString(animeName, dst.absolutePath).apply()
+                        return@withContext dst.absolutePath
+                    }
+                    val ok = runCatching { downloadTo(choice, dst) }.getOrDefault(false)
+                    if (ok) {
+                        choicePrefs.edit().putString(animeName, dst.absolutePath).apply()
+                        dst.absolutePath
+                    } else choice
+                }
+            }
+        }
+        return withContext(Dispatchers.IO) {
+            val dst = File(heroCacheDir, "${source.name}_${fileKey(animeName)}.jpg")
             if (dst.exists() && dst.length() > 0L) return@withContext dst.absolutePath
             val url = runCatching { fetch(animeName, source) }.getOrNull() ?: return@withContext null
             val ok = runCatching { downloadTo(url, dst) }.getOrDefault(false)

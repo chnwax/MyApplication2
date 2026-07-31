@@ -55,6 +55,7 @@ data class AppProgress(
 sealed class DownloadState {
     object Idle : DownloadState()
     data class Downloading(val progress: Float) : DownloadState()   // 0f–1f
+    data class Paused(val progress: Float) : DownloadState()        // 0f–1f, frozen at pause
     object Done : DownloadState()
     data class Error(val message: String) : DownloadState()
 }

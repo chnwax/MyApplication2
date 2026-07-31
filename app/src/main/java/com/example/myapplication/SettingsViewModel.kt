@@ -92,8 +92,8 @@ class SettingsViewModel @Inject constructor(
     val thumbLog: StateFlow<List<String>> = thumbnailRepository.logLines
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    fun startThumbPrefetch() { thumbnailRepository.startPrefetchAll() }
-    fun clearThumbLog()      { thumbnailRepository.clearLog() }
+    fun downloadThumbsNow() { thumbnailRepository.downloadMissingNow() }
+    fun clearThumbLog()     { thumbnailRepository.clearLog() }
 
     // ── Video stream cache (ExoPlayer SimpleCache "exo_stream") ────────────────
     private val streamCacheDir = File(appContext.cacheDir, "exo_stream")
@@ -169,6 +169,9 @@ class SettingsViewModel @Inject constructor(
     val thumbFastMode: StateFlow<Boolean> = settingsStore.thumbFastMode
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
+    val offlineMode: StateFlow<Boolean> = settingsStore.offlineMode
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
     private val _testResult = MutableStateFlow<TestResult>(TestResult.Idle)
     val testResult: StateFlow<TestResult> = _testResult.asStateFlow()
 
@@ -179,6 +182,7 @@ class SettingsViewModel @Inject constructor(
     fun saveHomeSubnet(subnet: String) { viewModelScope.launch { settingsStore.saveHomeSubnet(subnet) } }
     fun saveAuth(user: String, pass: String) { viewModelScope.launch { settingsStore.saveAuth(user, pass) } }
     fun setThumbFastMode(fast: Boolean)     { viewModelScope.launch { settingsStore.saveThumbFastMode(fast) } }
+    fun setOfflineMode(enabled: Boolean)    { viewModelScope.launch { settingsStore.saveOfflineMode(enabled) } }
     fun testConnection(urlInput: String) {
         val base = urlInput.trimEnd('/')
         if (base.isBlank()) { _testResult.value = TestResult.Fail("URL is empty"); return }
