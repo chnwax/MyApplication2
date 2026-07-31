@@ -6,6 +6,7 @@ import android.media.MediaMetadataRetriever
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.isActive
@@ -40,6 +41,8 @@ class ThumbnailRepository @Inject constructor(
     // Startup "some thumbs missing — download?" check. Runs once per process launch.
     @Volatile private var checkJob: Job? = null
     @Volatile private var checkedThisLaunch = false
+    // Test/preview: when true, the prompt's "Tak" runs a fake, network-free download.
+    @Volatile private var demoMode = false
 
     init {
         repoScope.launch {
@@ -87,7 +90,47 @@ class ThumbnailRepository @Inject constructor(
     private val _missingPrompt = MutableStateFlow<Int?>(null)
     val missingPrompt: StateFlow<Int?> = _missingPrompt.asStateFlow()
 
-    fun dismissMissingPrompt() { _missingPrompt.value = null }
+    fun dismissMissingPrompt() { demoMode = false; _missingPrompt.value = null }
+
+    /** Test/preview: raise the missing-thumbnails prompt with a sample count. Confirming
+     *  it runs a fake, network-free download animation so the user can see the flow. */
+    fun previewMissingPrompt(count: Int = 12) {
+        demoMode = true
+        _missingPrompt.value = count
+    }
+
+    /** Prompt "Tak" handler: preview animation in demo mode, else the real bulk fetch. */
+    fun confirmDownload() {
+        val preview = demoMode
+        demoMode = false
+        _missingPrompt.value = null
+        if (preview) runPreview() else downloadMissingNow()
+    }
+
+    /** Fake bulk fetch — drives the same overlay/log as the real one, no disk or network. */
+    private fun runPreview() {
+        if (fetchJob?.isActive == true) return
+        fetchJob = repoScope.launch(Dispatchers.IO) {
+            val total = 12
+            _fetchState.value = ThumbFetchState(active = true, done = 0, total = total)
+            clearLog()
+            tlog("— PODGLĄD: pobieranie miniatur —")
+            try {
+                for (i in 1..total) {
+                    if (!isActive) break
+                    delay(350)
+                    _fetchState.update { it.copy(done = i) }
+                    tlog("✓ Przykładowa seria · odcinek $i")
+                }
+                tlog("— Podgląd zakończony —")
+                delay(600)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } finally {
+                _fetchState.update { it.copy(active = false) }
+            }
+        }
+    }
 
     private fun tlog(msg: String) {
         android.util.Log.d("ThumbnailRepo", msg)

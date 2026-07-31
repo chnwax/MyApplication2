@@ -389,6 +389,7 @@ fun SettingsScreen(
                     verticalAlignment     = Alignment.CenterVertically
                 ) {
                     GalleryChip("Pobierz teraz", modifier = Modifier.weight(1f)) { viewModel.downloadThumbsNow() }
+                    GalleryChip("Test",          modifier = Modifier.weight(1f)) { viewModel.testMissingThumbs() }
                     GalleryChip("Wyczyść",       modifier = Modifier.weight(1f)) { viewModel.clearThumbLog() }
                 }
                 GalleryDivider()

@@ -35,10 +35,7 @@ class SeriesViewModel @Inject constructor(
     // Startup "brakuje X miniatur — pobrać?" prompt (null = brak).
     val missingThumbPrompt: StateFlow<Int?> = thumbnailRepository.missingPrompt
     fun dismissThumbPrompt() = thumbnailRepository.dismissMissingPrompt()
-    fun confirmThumbDownload() {
-        thumbnailRepository.dismissMissingPrompt()
-        thumbnailRepository.downloadMissingNow()
-    }
+    fun confirmThumbDownload() = thumbnailRepository.confirmDownload()
 
     private val _seriesScreenState = MutableStateFlow(SeriesScreenState())
     val seriesScreenState: StateFlow<SeriesScreenState> = _seriesScreenState.asStateFlow()

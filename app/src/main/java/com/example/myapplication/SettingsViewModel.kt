@@ -94,6 +94,8 @@ class SettingsViewModel @Inject constructor(
 
     fun downloadThumbsNow() { thumbnailRepository.downloadMissingNow() }
     fun clearThumbLog()     { thumbnailRepository.clearLog() }
+    /** Test: preview the "missing thumbnails" prompt + its blocking download screen. */
+    fun testMissingThumbs() { thumbnailRepository.previewMissingPrompt() }
 
     // ── Video stream cache (ExoPlayer SimpleCache "exo_stream") ────────────────
     private val streamCacheDir = File(appContext.cacheDir, "exo_stream")

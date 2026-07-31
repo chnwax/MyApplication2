@@ -45,6 +45,7 @@ import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Search
@@ -60,6 +61,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
@@ -69,6 +71,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -174,11 +177,17 @@ private fun AppNavigation() {
         }
     }
 
+    // Missing-thumbnails prompt drives a frosted blur over the whole app behind it.
+    // Blur is applied instantly (no tween) so it appears in lock-step with the card —
+    // an animated blur lagged a beat behind the dialog.
+    val promptVisible = missingThumbs != null && missingThumbs!! > 0 && !thumbFetch.active && !splashVisible
+    val contentBlur = if (promptVisible) 22.dp else 0.dp
+
     Box(Modifier.fillMaxSize()) {
         NavHost(
             navController    = navController,
             startDestination = Tabs,
-            modifier         = Modifier.fillMaxSize()
+            modifier         = Modifier.fillMaxSize().blur(contentBlur)
         ) {
             composable<Tabs> {
                 TabsScreen(
@@ -235,19 +244,167 @@ private fun AppNavigation() {
         }
 
         // On entry: if thumbnails are missing, ask whether to download them.
-        val missing = missingThumbs
-        if (missing != null && missing > 0 && !thumbFetch.active && !splashVisible) {
-            AlertDialog(
-                onDismissRequest = { seriesViewModel.dismissThumbPrompt() },
-                title   = { Text("Brakuje miniatur") },
-                text    = { Text("Brakuje $missing miniatur. Pobrać teraz?") },
-                confirmButton = {
-                    TextButton(onClick = { seriesViewModel.confirmThumbDownload() }) { Text("Tak") }
-                },
-                dismissButton = {
-                    TextButton(onClick = { seriesViewModel.dismissThumbPrompt() }) { Text("Nie") }
-                }
+        if (promptVisible) {
+            MissingThumbsDialog(
+                count     = missingThumbs ?: 0,
+                onConfirm = { seriesViewModel.confirmThumbDownload() },
+                onDismiss = { seriesViewModel.dismissThumbPrompt() }
             )
+        }
+    }
+}
+
+/** Polish plural for "miniatura" (thumbnail): 1 → miniatura, 2-4 → miniatury, else miniatur. */
+private fun thumbPlural(n: Int): String = when {
+    n == 1 -> "miniatura"
+    n % 10 in 2..4 && (n % 100 < 12 || n % 100 > 14) -> "miniatury"
+    else -> "miniatur"
+}
+
+/**
+ * Modern, frosted "missing thumbnails" prompt. Full-screen dim scrim (the app behind is
+ * blurred by the caller), centered glass card with an accent halo icon, gradient primary
+ * action and ghost dismiss. Tapping the scrim dismisses.
+ */
+@Composable
+private fun MissingThumbsDialog(count: Int, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    // Gentle breathing halo behind the icon badge.
+    val pulse by rememberInfiniteTransition(label = "haloPulse").animateFloat(
+        initialValue  = 0.55f,
+        targetValue   = 1f,
+        animationSpec = infiniteRepeatable(tween(1400), RepeatMode.Reverse),
+        label         = "halo"
+    )
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(
+                Brush.radialGradient(
+                    0f to ColorAccent.copy(alpha = 0.10f),
+                    0.6f to Color.Black.copy(alpha = 0.55f),
+                    1f to Color.Black.copy(alpha = 0.72f)
+                )
+            )
+            // Tap outside the card = dismiss.
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) { onDismiss() },
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+            modifier = Modifier
+                .padding(horizontal = 30.dp)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(30.dp))
+                .border(
+                    width = 1.dp,
+                    brush = Brush.verticalGradient(
+                        0f to Color.White.copy(alpha = 0.16f),
+                        1f to Color.White.copy(alpha = 0.03f)
+                    ),
+                    shape = RoundedCornerShape(30.dp)
+                )
+                .background(
+                    Brush.verticalGradient(
+                        0f to lerp(ColorSurface, ColorAccent, 0.05f).copy(alpha = 0.97f),
+                        1f to ColorBackground.copy(alpha = 0.97f)
+                    )
+                )
+                // Consume taps on the card so they don't bubble to the scrim.
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null
+                ) {}
+                .padding(horizontal = 26.dp, vertical = 30.dp)
+        ) {
+            // Accent halo + icon badge.
+            Box(contentAlignment = Alignment.Center) {
+                Box(
+                    modifier = Modifier
+                        .size(88.dp)
+                        .alpha(pulse * 0.5f)
+                        .clip(CircleShape)
+                        .background(
+                            Brush.radialGradient(
+                                0f to ColorAccent.copy(alpha = 0.55f),
+                                1f to Color.Transparent
+                            )
+                        )
+                )
+                Box(
+                    modifier = Modifier
+                        .size(60.dp)
+                        .clip(CircleShape)
+                        .background(
+                            Brush.verticalGradient(
+                                0f to lerp(ColorAccent, Color.White, 0.18f),
+                                1f to ColorAccent
+                            )
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector        = Icons.Default.Image,
+                        contentDescription = null,
+                        tint               = ColorOnAccent,
+                        modifier           = Modifier.size(30.dp)
+                    )
+                }
+            }
+
+            Text(
+                text       = "Brakuje miniatur",
+                color      = ColorTextPrimary,
+                fontFamily = SerifDisplay,
+                fontSize   = 23.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Text(
+                text      = "Znaleziono $count ${thumbPlural(count)} do pobrania. Pobrać je teraz?",
+                color     = ColorTextMuted,
+                fontSize  = 14.sp,
+                lineHeight = 20.sp,
+                textAlign = TextAlign.Center
+            )
+
+            Row(
+                modifier              = Modifier.fillMaxWidth().padding(top = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // Ghost dismiss.
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(50.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(16.dp))
+                        .clickable { onDismiss() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("Nie", color = ColorTextMuted, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                }
+                // Gradient primary.
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(50.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(
+                            Brush.horizontalGradient(
+                                0f to lerp(ColorAccent, Color.White, 0.12f),
+                                1f to ColorAccent
+                            )
+                        )
+                        .clickable { onConfirm() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("Tak, pobierz", color = ColorOnAccent, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
         }
     }
 }
