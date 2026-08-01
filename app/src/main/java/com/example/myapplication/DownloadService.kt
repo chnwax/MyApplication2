@@ -2,6 +2,8 @@ package com.example.myapplication
 
 import android.content.Context
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
@@ -14,7 +16,19 @@ class DownloadService(private val context: Context, private val apiService: ApiS
     companion object {
         private const val CHUNKS = 6
         private const val BUFFER = 2 * 1024 * 1024 // 2 MB
+        private const val META_VERSION = "v1"
+        // Weak servers (Pi Zero W) choke when many episodes each open CHUNKS
+        // connections at once. Gate whole-file downloads so at most this many run
+        // concurrently; a single file still gets all its chunks.
+        private const val MAX_CONCURRENT_DOWNLOADS = 2
     }
+
+    // Progress callback: bytes done, total bytes (0 if unknown), bytes/sec (0 if unknown).
+    fun interface ProgressListener {
+        suspend fun onProgress(downloaded: Long, total: Long, bytesPerSec: Long)
+    }
+
+    private val downloadGate = Semaphore(MAX_CONCURRENT_DOWNLOADS)
 
     private fun baseDir(): File =
         File(context.getExternalFilesDir(null), "anime")
@@ -37,7 +51,7 @@ class DownloadService(private val context: Context, private val apiService: ApiS
             ?.filter { it.isDirectory }
             ?.mapNotNull { seriesDir ->
                 val episodes = seriesDir.walkTopDown()
-                    .filter { it.isFile && !it.name.endsWith(".part") && !it.name.contains(".chunk") }
+                    .filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".part.meta") }
                     .map {
                         val relPath = it.relativeTo(seriesDir).path.replace("\\", "/")
                         DownloadedEpisode(relPath, it.length())
@@ -66,21 +80,23 @@ class DownloadService(private val context: Context, private val apiService: ApiS
         seriesDir(seriesName).deleteRecursively()
     }
 
-    // Cancel cleanup: drop the in-flight .part temp only. Never touches a finished file.
+    // Cancel cleanup: drop the in-flight .part temp and its resume sidecar.
+    // Never touches a finished file.
     fun deletePartial(seriesName: String, filename: String) {
         val dest = localFile(seriesName, filename)
         File(dest.parent, "${dest.name}.part").delete()
+        File(dest.parent, "${dest.name}.part.meta").delete()
     }
 
     fun cleanupOrphanedFiles() {
         val base = baseDir()
         if (!base.exists()) return
         base.walkTopDown()
-            .filter { it.isFile && (it.name.endsWith(".part") || it.name.contains(".chunk")) }
+            .filter { it.isFile && (it.name.endsWith(".part") || it.name.endsWith(".part.meta")) }
             .forEach { it.delete() }
     }
 
-    // ── Download (parallel 4-chunk if server supports Range) ─────────────────
+    // ── Download (parallel resumable chunks if server supports Range) ─────────
 
     private fun bestQualityHeaders(conn: HttpURLConnection, authHeader: String? = null) {
         conn.setRequestProperty("Connection", "keep-alive")
@@ -93,66 +109,96 @@ class DownloadService(private val context: Context, private val apiService: ApiS
         baseUrl: String,
         seriesName: String,
         filename: String,
-        onProgress: suspend (Float) -> Unit,
+        onProgress: ProgressListener,
         authHeader: String? = null
     ): Result<File> = withContext(Dispatchers.IO) {
-        val destFile = localFile(seriesName, filename)
-        destFile.parentFile?.mkdirs()
-        val urlStr = apiService.downloadUrl(baseUrl, seriesName, filename)
+        downloadGate.withPermit {
+            val destFile = localFile(seriesName, filename)
+            destFile.parentFile?.mkdirs()
+            val urlStr = apiService.downloadUrl(baseUrl, seriesName, filename)
 
-        try {
-            // Probe file size and Range support
-            val head = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                requestMethod = "HEAD"
-                connectTimeout = 10_000
-                readTimeout = 10_000
-                bestQualityHeaders(this, authHeader)
-                connect()
-            }
-            val totalSize = head.contentLengthLong
-            val acceptsRanges = head.getHeaderField("Accept-Ranges") == "bytes"
-            head.disconnect()
+            try {
+                // Probe file size, Range support and ETag.
+                val head = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "HEAD"
+                    connectTimeout = 10_000
+                    readTimeout = 10_000
+                    bestQualityHeaders(this, authHeader)
+                    connect()
+                }
+                val totalSize = head.contentLengthLong
+                val acceptsRanges = head.getHeaderField("Accept-Ranges") == "bytes"
+                val etag = head.getHeaderField("ETag")
+                head.disconnect()
 
-            if (totalSize > 0 && acceptsRanges) {
-                val result = downloadParallel(urlStr, destFile, totalSize, onProgress, authHeader)
-                if (result.isFailure) downloadSimple(urlStr, destFile, onProgress, authHeader) else result
-            } else {
-                downloadSimple(urlStr, destFile, onProgress, authHeader)
+                if (totalSize > 0 && acceptsRanges) {
+                    val result = downloadParallel(urlStr, destFile, totalSize, etag, onProgress, authHeader)
+                    // Fall back to a plain download only on a real failure — never after a
+                    // user pause/cancel (which would overwrite the kept partial from zero).
+                    if (result.isFailure && isActive) {
+                        downloadSimple(urlStr, destFile, onProgress, authHeader)
+                    } else result
+                } else {
+                    downloadSimple(urlStr, destFile, onProgress, authHeader)
+                }
+            } catch (e: Exception) {
+                Result.failure(e)
             }
-        } catch (e: Exception) {
-            Result.failure(e)
         }
     }
 
-    // ── Parallel chunked download ─────────────────────────────────────────────
+    // ── Parallel resumable chunked download ──────────────────────────────────
 
     private suspend fun downloadParallel(
         urlStr: String,
         destFile: File,
         totalSize: Long,
-        onProgress: suspend (Float) -> Unit,
+        etag: String?,
+        onProgress: ProgressListener,
         authHeader: String? = null
     ): Result<File> = coroutineScope {
         val tempFile = File(destFile.parent, "${destFile.name}.part")
+        val metaFile = File(destFile.parent, "${destFile.name}.part.meta")
 
         try {
-            // Preallocate the full file once so each chunk writes straight into its
-            // byte range (no per-chunk temp files, no merge/copy pass afterwards).
-            RandomAccessFile(tempFile, "rw").use { it.setLength(totalSize) }
+            // Resume if a valid sidecar exists for the same file (size + ETag match);
+            // otherwise start fresh: reserve space and preallocate the full length.
+            val completed = loadResumeState(metaFile, tempFile, totalSize, etag)
+            if (completed == null) {
+                val free = (destFile.parentFile?.usableSpace ?: 0L)
+                if (free in 1 until totalSize) {
+                    return@coroutineScope Result.failure(
+                        Exception("Not enough space: need ${totalSize / (1024 * 1024)} MB, free ${free / (1024 * 1024)} MB")
+                    )
+                }
+                RandomAccessFile(tempFile, "rw").use { it.setLength(totalSize) }
+            }
+            val doneBytes = completed ?: LongArray(CHUNKS)
 
             val bytesPerChunk = totalSize / CHUNKS
-            val downloaded   = AtomicLong(0)
+            val downloaded   = AtomicLong(doneBytes.sum())
             val lastReportMs = AtomicLong(0)
+            val lastReportBytes = AtomicLong(downloaded.get())
+            val metaLock = Any()
+
+            fun chunkStart(i: Int) = i * bytesPerChunk
+            fun chunkEnd(i: Int) = if (i == CHUNKS - 1) totalSize - 1 else chunkStart(i) + bytesPerChunk - 1
+
+            fun persistMeta() = synchronized(metaLock) { writeResumeState(metaFile, totalSize, etag, doneBytes) }
 
             val jobs = (0 until CHUNKS).map { i ->
                 async(Dispatchers.IO) {
-                    val start = i * bytesPerChunk
-                    val end = if (i == CHUNKS - 1) totalSize - 1 else start + bytesPerChunk - 1
+                    val start = chunkStart(i)
+                    val end = chunkEnd(i)
+                    val chunkLen = end - start + 1
+                    val already = doneBytes[i].coerceIn(0, chunkLen)
+                    if (already >= chunkLen) return@async   // chunk already complete from a prior run
+
                     val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
                         connectTimeout = 15_000
                         readTimeout = 60_000
-                        setRequestProperty("Range", "bytes=$start-$end")
+                        setRequestProperty("Range", "bytes=${start + already}-$end")
                         bestQualityHeaders(this, authHeader)
                         connect()
                     }
@@ -160,22 +206,34 @@ class DownloadService(private val context: Context, private val apiService: ApiS
                         conn.disconnect()
                         throw Exception("Server returned ${conn.responseCode} for range request; expected 206")
                     }
+                    // If the file changed server-side mid-transfer, the resumed bytes are
+                    // stale — bail so the caller can discard and restart cleanly.
+                    val liveTag = conn.getHeaderField("ETag")
+                    if (etag != null && liveTag != null && liveTag != etag) {
+                        conn.disconnect()
+                        throw Exception("Remote file changed during download (ETag mismatch)")
+                    }
                     try {
                         // Own handle per chunk; regions never overlap, so concurrent
                         // writes to non-overlapping offsets of the same file are safe.
                         conn.inputStream.use { input ->
                             RandomAccessFile(tempFile, "rw").use { raf ->
-                                raf.seek(start)
+                                raf.seek(start + already)
                                 val buf = ByteArray(BUFFER)
                                 var n: Int
                                 while (input.read(buf).also { n = it } >= 0) {
                                     if (!isActive) return@async
                                     raf.write(buf, 0, n)
+                                    doneBytes[i] += n
                                     val total = downloaded.addAndGet(n.toLong())
                                     val now  = System.currentTimeMillis()
                                     val prev = lastReportMs.get()
                                     if (now - prev > 300L && lastReportMs.compareAndSet(prev, now)) {
-                                        onProgress((total.toFloat() / totalSize).coerceIn(0f, 1f))
+                                        val prevBytes = lastReportBytes.getAndSet(total)
+                                        val bps = if (now > prev && prev > 0)
+                                            ((total - prevBytes) * 1000 / (now - prev)) else 0L
+                                        persistMeta()
+                                        onProgress.onProgress(total, totalSize, bps)
                                     }
                                 }
                             }
@@ -189,31 +247,71 @@ class DownloadService(private val context: Context, private val apiService: ApiS
             jobs.awaitAll()
 
             if (!isActive) {
-                tempFile.delete()
+                // Paused/cancelled: keep .part + meta so the next run resumes.
+                persistMeta()
                 return@coroutineScope Result.failure(Exception("Cancelled"))
             }
 
+            // Integrity: every byte must be present before we publish the file.
+            if (tempFile.length() != totalSize || downloaded.get() != totalSize) {
+                tempFile.delete(); metaFile.delete()
+                return@coroutineScope Result.failure(
+                    Exception("Size mismatch: got ${tempFile.length()} of $totalSize bytes")
+                )
+            }
+
+            metaFile.delete()
             if (!tempFile.renameTo(destFile)) {
                 tempFile.copyTo(destFile, overwrite = true)
                 tempFile.delete()
             }
-            onProgress(1f)
+            onProgress.onProgress(totalSize, totalSize, 0L)
             Result.success(destFile)
         } catch (e: Exception) {
-            tempFile.delete()
+            // Keep the partial on cooperative cancellation so a resume can pick it up;
+            // drop it on genuine errors (corrupt/stale state) to force a clean retry.
+            if (isActive) { tempFile.delete(); metaFile.delete() }
             Result.failure(e)
         }
     }
 
-    // ── Simple single-connection fallback ─────────────────────────────────────
+    // Returns per-chunk done-byte counts if a valid resume sidecar matches this file,
+    // or null if the caller should start fresh.
+    private fun loadResumeState(metaFile: File, tempFile: File, totalSize: Long, etag: String?): LongArray? {
+        if (!metaFile.exists() || !tempFile.exists() || tempFile.length() != totalSize) return null
+        return try {
+            val lines = metaFile.readLines()
+            if (lines.size < 4 || lines[0] != META_VERSION) return null
+            if (lines[1].toLongOrNull() != totalSize) return null
+            val savedTag = lines[2].takeIf { it != "-" }
+            if (etag != null && savedTag != null && etag != savedTag) return null
+            val parts = lines[3].split(",").mapNotNull { it.toLongOrNull() }
+            if (parts.size != CHUNKS) return null
+            parts.toLongArray()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun writeResumeState(metaFile: File, totalSize: Long, etag: String?, done: LongArray) {
+        try {
+            metaFile.writeText(
+                "$META_VERSION\n$totalSize\n${etag ?: "-"}\n${done.joinToString(",")}"
+            )
+        } catch (_: Exception) { /* best-effort; resume just falls back to restart */ }
+    }
+
+    // ── Simple single-connection fallback (no resume) ────────────────────────
 
     private suspend fun downloadSimple(
         urlStr: String,
         destFile: File,
-        onProgress: suspend (Float) -> Unit,
+        onProgress: ProgressListener,
         authHeader: String? = null
     ): Result<File> = withContext(Dispatchers.IO) {
         val tempFile = File(destFile.parent, "${destFile.name}.part")
+        val metaFile = File(destFile.parent, "${destFile.name}.part.meta")
+        metaFile.delete()  // no resume on this path; drop any stale sidecar
         try {
             val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
@@ -225,7 +323,7 @@ class DownloadService(private val context: Context, private val apiService: ApiS
             val contentLength = conn.contentLengthLong
             var bytesRead = 0L
             var lastReportMs = 0L
-            var lastReportPct = 0f
+            var lastReportBytes = 0L
 
             conn.inputStream.use { input ->
                 FileOutputStream(tempFile).use { out ->
@@ -238,23 +336,29 @@ class DownloadService(private val context: Context, private val apiService: ApiS
                         }
                         out.write(buf, 0, n)
                         bytesRead += n
-                        if (contentLength > 0) {
-                            val now = System.currentTimeMillis()
-                            val pct = (bytesRead.toFloat() / contentLength).coerceIn(0f, 1f)
-                            if (now - lastReportMs > 300L || pct - lastReportPct > 0.01f) {
-                                onProgress(pct)
-                                lastReportMs = now
-                                lastReportPct = pct
-                            }
+                        val now = System.currentTimeMillis()
+                        if (now - lastReportMs > 300L) {
+                            val bps = if (now > lastReportMs && lastReportMs > 0)
+                                ((bytesRead - lastReportBytes) * 1000 / (now - lastReportMs)) else 0L
+                            onProgress.onProgress(bytesRead, contentLength.coerceAtLeast(0), bps)
+                            lastReportMs = now
+                            lastReportBytes = bytesRead
                         }
                     }
                 }
             }
             conn.disconnect()
+            if (contentLength > 0 && tempFile.length() != contentLength) {
+                tempFile.delete()
+                return@withContext Result.failure(
+                    Exception("Size mismatch: got ${tempFile.length()} of $contentLength bytes")
+                )
+            }
             if (!tempFile.renameTo(destFile)) {
                 tempFile.copyTo(destFile, overwrite = true)
                 tempFile.delete()
             }
+            onProgress.onProgress(bytesRead, contentLength.coerceAtLeast(0), 0L)
             Result.success(destFile)
         } catch (e: Exception) {
             tempFile.delete()

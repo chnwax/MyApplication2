@@ -185,6 +185,17 @@ private fun EpDownloadButton(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
+            if (state.bytesPerSec > 0) {
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        formatSpeed(state.bytesPerSec),
+                        color = ColorTextPrimary, fontSize = 10.sp, fontWeight = FontWeight.SemiBold
+                    )
+                    if (state.etaSeconds >= 0) {
+                        Text(formatEta(state.etaSeconds), color = ColorTextMuted, fontSize = 9.sp)
+                    }
+                }
+            }
             RingControl(state.progress, ColorAccent, Icons.Default.Pause, "Pauza", 14.dp, onPause)
             IconButton(onClick = onCancel, modifier = Modifier.size(34.dp)) {
                 Icon(Icons.Default.Close, "Anuluj", tint = ColorTextMuted, modifier = Modifier.size(18.dp))
@@ -232,4 +243,15 @@ private fun RingControl(
         )
         Icon(icon, desc, tint = ColorTextPrimary, modifier = Modifier.size(iconSize))
     }
+}
+
+private fun formatSpeed(bytesPerSec: Long): String {
+    val mb = bytesPerSec / (1024.0 * 1024.0)
+    return if (mb >= 1.0) "%.1f MB/s".format(mb) else "%.0f KB/s".format(bytesPerSec / 1024.0)
+}
+
+private fun formatEta(seconds: Long): String = when {
+    seconds >= 3600 -> "%dh %dm".format(seconds / 3600, (seconds % 3600) / 60)
+    seconds >= 60   -> "%dm %ds".format(seconds / 60, seconds % 60)
+    else            -> "${seconds}s"
 }

@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import coil.compose.AsyncImage
+import com.example.myapplication.ActiveDownload
 import com.example.myapplication.DownloadViewModel
 import com.example.myapplication.DownloadedEpisode
 import com.example.myapplication.SeriesImageStore
@@ -71,6 +72,7 @@ fun DownloadsScreen(
     viewModel: DownloadViewModel = hiltViewModel()
 ) {
     val downloads by viewModel.downloads.collectAsStateWithLifecycle()
+    val active by viewModel.activeDownloads.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
     LaunchedEffect(Unit) { viewModel.refreshDownloads() }
@@ -112,7 +114,7 @@ fun DownloadsScreen(
             )
         }
 
-        if (downloads.isEmpty()) {
+        if (downloads.isEmpty() && active.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -138,33 +140,51 @@ fun DownloadsScreen(
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                item(key = "storage_card") {
-                    StorageCard(
-                        usedBytes      = totalBytes,
-                        availableBytes = availableBytes,
-                        totalEpisodes  = totalEpisodes,
-                        seriesCount    = downloads.size
-                    )
-                }
-
-                item(key = "offline_header") {
-                    Text(
-                        "Available offline",
-                        color    = ColorTextMuted,
-                        style    = MaterialTheme.typography.labelMedium,
-                        modifier = Modifier.padding(top = 8.dp, start = 2.dp, bottom = 4.dp)
-                    )
-                }
-
-                downloads.entries.sortedBy { it.key }.forEach { (seriesName, episodes) ->
-                    item(key = "series_$seriesName") {
-                        SeriesDownloadSection(
-                            seriesName      = seriesName,
-                            episodes        = episodes,
-                            imageUrl        = remember(seriesName) { imageStore.getLocalPath(seriesName) },
-                            onDeleteEpisode = { filename -> viewModel.deleteDownloadedEpisode(seriesName, filename) },
-                            onDeleteAll     = { viewModel.deleteSeriesDownloads(seriesName) }
+                if (active.isNotEmpty()) {
+                    item(key = "active_header") {
+                        Text(
+                            "Downloading",
+                            color    = ColorTextMuted,
+                            style    = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.padding(start = 2.dp, bottom = 4.dp)
                         )
+                    }
+                    active.forEach { dl ->
+                        item(key = "active_${dl.seriesName}_${dl.filename}") {
+                            ActiveDownloadCard(dl)
+                        }
+                    }
+                }
+
+                if (downloads.isNotEmpty()) {
+                    item(key = "storage_card") {
+                        StorageCard(
+                            usedBytes      = totalBytes,
+                            availableBytes = availableBytes,
+                            totalEpisodes  = totalEpisodes,
+                            seriesCount    = downloads.size
+                        )
+                    }
+
+                    item(key = "offline_header") {
+                        Text(
+                            "Available offline",
+                            color    = ColorTextMuted,
+                            style    = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.padding(top = 8.dp, start = 2.dp, bottom = 4.dp)
+                        )
+                    }
+
+                    downloads.entries.sortedBy { it.key }.forEach { (seriesName, episodes) ->
+                        item(key = "series_$seriesName") {
+                            SeriesDownloadSection(
+                                seriesName      = seriesName,
+                                episodes        = episodes,
+                                imageUrl        = remember(seriesName) { imageStore.getLocalPath(seriesName) },
+                                onDeleteEpisode = { filename -> viewModel.deleteDownloadedEpisode(seriesName, filename) },
+                                onDeleteAll     = { viewModel.deleteSeriesDownloads(seriesName) }
+                            )
+                        }
                     }
                 }
 
@@ -172,6 +192,82 @@ fun DownloadsScreen(
             }
         }
     }
+}
+
+@Composable
+private fun ActiveDownloadCard(dl: ActiveDownload) {
+    val cleanName = remember(dl.filename) {
+        dl.filename.substringAfterLast("/")
+            .substringBeforeLast(".")
+            .replace(Regex("\\[[^\\]]*\\]"), "")
+            .replace(Regex("\\([^)]*\\)"), "")
+            .replace('_', ' ').trim()
+            .ifBlank { dl.filename.substringBeforeLast(".") }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(ColorSurface)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    dl.seriesName,
+                    color      = ColorTextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    style      = MaterialTheme.typography.bodyMedium,
+                    maxLines   = 1,
+                    overflow   = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    cleanName,
+                    color    = ColorTextMuted,
+                    style    = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(horizontalAlignment = Alignment.End) {
+                if (dl.bytesPerSec > 0) {
+                    Text(
+                        formatSpeed(dl.bytesPerSec),
+                        color      = ColorAccent,
+                        fontSize   = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Text(
+                    if (dl.etaSeconds >= 0) formatEta(dl.etaSeconds)
+                    else "${(dl.progress * 100).toInt()}%",
+                    color    = ColorTextMuted,
+                    fontSize = 10.sp
+                )
+            }
+        }
+        LinearProgressIndicator(
+            progress   = { dl.progress },
+            modifier   = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
+            color      = ColorAccent,
+            trackColor = ColorBorder
+        )
+    }
+}
+
+private fun formatSpeed(bytesPerSec: Long): String {
+    val mb = bytesPerSec / (1024.0 * 1024.0)
+    return if (mb >= 1.0) "%.1f MB/s".format(mb) else "%.0f KB/s".format(bytesPerSec / 1024.0)
+}
+
+private fun formatEta(seconds: Long): String = when {
+    seconds >= 3600 -> "%dh %dm".format(seconds / 3600, (seconds % 3600) / 60)
+    seconds >= 60   -> "%dm %ds".format(seconds / 60, seconds % 60)
+    else            -> "${seconds}s"
 }
 
 @Composable

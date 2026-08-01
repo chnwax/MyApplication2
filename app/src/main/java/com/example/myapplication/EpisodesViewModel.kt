@@ -6,8 +6,10 @@ import androidx.lifecycle.viewModelScope
 import androidx.work.*
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 
 @HiltViewModel
@@ -50,6 +52,9 @@ class EpisodesViewModel @Inject constructor(
 
     private var currentSeriesName: String = ""
     private var rawSeasons: List<SeasonInfo> = emptyList()
+
+    // One WorkInfo observer per unique download, keyed by "series::file".
+    private val observationJobs = mutableMapOf<String, Job>()
 
     init {
         viewModelScope.launch {
@@ -151,13 +156,18 @@ class EpisodesViewModel @Inject constructor(
             val parts      = filename.split("/")
             val seasonName = if (parts.size > 1) parts.dropLast(1).joinToString("/") else ""
             val episodeFile = parts.last()
+            // Preserve any in-flight download state across list rebuilds; otherwise a
+            // rebuild (e.g. when a *different* episode finishes) would wipe active rows
+            // back to Idle even though their worker is still running.
+            val existing = _episodesScreenState.value.episodes
+                .firstOrNull { it.index == index }?.downloadState
             EpisodeUiState(
                 index         = index,
                 filename      = filename,
                 displayName   = cleanEpisodeName(episodeFile),
                 seasonName    = seasonName,
                 progress      = ep,
-                downloadState = DownloadState.Idle,
+                downloadState = if (downloaded) DownloadState.Idle else existing ?: DownloadState.Idle,
                 isDownloaded  = downloaded
             )
         }
@@ -181,15 +191,13 @@ class EpisodesViewModel @Inject constructor(
         return name.ifBlank { filename.substringBeforeLast(".") }
     }
 
-    // Start a fresh download OR resume a paused one (resume restarts the transfer).
+    // Start a fresh download OR resume a paused one. The worker resumes from the
+    // kept .part via HTTP Range, so a resume continues instead of restarting.
     fun downloadEpisode(seriesName: String, episodeUiState: EpisodeUiState) {
         val idx      = episodeUiState.index
         val filename = episodeUiState.filename
         updateEpisodeDownloadState(idx, DownloadState.Downloading(0f))
-        viewModelScope.launch {
-            val authHdr = settingsStore.authHeader.first()
-            enqueueDownload(seriesName, idx, filename, authHdr)
-        }
+        enqueueDownload(seriesName, idx, filename)
     }
 
     // Pause: stop the worker (frees network/battery), keep the row so the user can resume.
@@ -216,39 +224,58 @@ class EpisodesViewModel @Inject constructor(
         _episodesScreenState.value.episodes.firstOrNull { it.index == index }?.downloadState
             ?: DownloadState.Idle
 
-    private fun enqueueDownload(seriesName: String, idx: Int, filename: String, authHdr: String?) {
+    private fun enqueueDownload(seriesName: String, idx: Int, filename: String) {
+        // Credentials are read inside the worker (never persisted in WorkManager input).
         val request = OneTimeWorkRequestBuilder<DownloadWorker>()
             .setInputData(workDataOf(
                 DownloadWorker.KEY_BASE_URL    to serverUrl.value,
                 DownloadWorker.KEY_SERIES_NAME to seriesName,
-                DownloadWorker.KEY_FILENAME    to filename,
-                DownloadWorker.KEY_AUTH_HEADER to authHdr
+                DownloadWorker.KEY_FILENAME    to filename
             ))
+            .setConstraints(
+                Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                    .build()
+            )
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.SECONDS)
             .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
             .addTag("anime_download")
             .build()
 
+        val uniqueName = "${seriesName}::${filename}"
         val wm = WorkManager.getInstance(context)
-        wm.enqueueUniqueWork("${seriesName}::${filename}", ExistingWorkPolicy.KEEP, request)
+        wm.enqueueUniqueWork(uniqueName, ExistingWorkPolicy.KEEP, request)
 
-        wm.getWorkInfoByIdFlow(request.id)
+        // One observer per episode: cancel the previous one so repeated pause/resume
+        // doesn't stack collectors all writing the same row.
+        observationJobs.remove(uniqueName)?.cancel()
+        observationJobs[uniqueName] = wm.getWorkInfoByIdFlow(request.id)
             .onEach { info ->
                 when (info?.state) {
+                    WorkInfo.State.ENQUEUED ->
+                        if (currentDownloadState(idx) !is DownloadState.Paused) {
+                            updateEpisodeDownloadState(idx, DownloadState.Downloading(0f))
+                        }
                     WorkInfo.State.RUNNING -> {
                         // Ignore late RUNNING emissions after a user pause so they don't un-pause the UI.
                         if (currentDownloadState(idx) !is DownloadState.Paused) {
-                            val p = info.progress.getFloat(DownloadWorker.KEY_PROGRESS, 0f)
-                            updateEpisodeDownloadState(idx, DownloadState.Downloading(p))
+                            val p   = info.progress.getFloat(DownloadWorker.KEY_PROGRESS, 0f)
+                            val bps = info.progress.getLong(DownloadWorker.KEY_SPEED, 0L)
+                            val eta = info.progress.getLong(DownloadWorker.KEY_ETA, -1L)
+                            updateEpisodeDownloadState(idx, DownloadState.Downloading(p, bps, eta))
                         }
                     }
                     WorkInfo.State.SUCCEEDED -> {
                         updateEpisodeDownloadState(idx, DownloadState.Done)
                         buildEpisodesUiState(seriesName, _currentEpisodeFiles.value)
+                        observationJobs.remove(uniqueName)?.cancel()
                     }
                     // CANCELLED = user pause/cancel; terminal state is already set at the call site.
-                    WorkInfo.State.CANCELLED -> {}
-                    WorkInfo.State.FAILED ->
+                    WorkInfo.State.CANCELLED -> observationJobs.remove(uniqueName)
+                    WorkInfo.State.FAILED -> {
                         updateEpisodeDownloadState(idx, DownloadState.Error("Download failed"))
+                        observationJobs.remove(uniqueName)
+                    }
                     else -> {}
                 }
             }

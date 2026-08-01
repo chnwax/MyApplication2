@@ -54,11 +54,24 @@ data class AppProgress(
 
 sealed class DownloadState {
     object Idle : DownloadState()
-    data class Downloading(val progress: Float) : DownloadState()   // 0f–1f
+    data class Downloading(
+        val progress: Float,            // 0f–1f
+        val bytesPerSec: Long = 0L,     // 0 = unknown
+        val etaSeconds: Long = -1L      // -1 = unknown
+    ) : DownloadState()
     data class Paused(val progress: Float) : DownloadState()        // 0f–1f, frozen at pause
     object Done : DownloadState()
     data class Error(val message: String) : DownloadState()
 }
+
+// Active (in-flight) download surfaced on the Downloads screen.
+data class ActiveDownload(
+    val seriesName: String,
+    val filename: String,
+    val progress: Float,
+    val bytesPerSec: Long = 0L,
+    val etaSeconds: Long = -1L
+)
 
 // ── UI state ──────────────────────────────────────────────────────────────────
 

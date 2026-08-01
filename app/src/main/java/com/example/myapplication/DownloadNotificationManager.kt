@@ -10,7 +10,6 @@ class DownloadNotificationManager(private val context: Context) {
 
     companion object {
         private const val CHANNEL_ID = "anime_downloads"
-        private const val NOTIF_BASE = 2000
     }
 
     init {
@@ -21,8 +20,10 @@ class DownloadNotificationManager(private val context: Context) {
             .createNotificationChannel(channel)
     }
 
+    // Single source of truth in DownloadWorker so progress, done, error and cancel
+    // all address the same notification.
     private fun notifId(seriesName: String, filename: String): Int =
-        (seriesName + filename).hashCode() xor NOTIF_BASE
+        DownloadWorker.notifIdFor(seriesName, filename)
 
     fun progress(seriesName: String, filename: String, progress: Float) {
         val n = NotificationCompat.Builder(context, CHANNEL_ID)
