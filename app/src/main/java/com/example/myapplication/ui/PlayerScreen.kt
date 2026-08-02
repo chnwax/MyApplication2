@@ -51,6 +51,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.CacheDataSource
@@ -147,7 +148,7 @@ fun PlayerScreen(
                 }
             }
         val cache: SimpleCache? = AnimeApp.streamCache
-        val dataSourceFactory = if (cache != null) {
+        val remoteFactory = if (cache != null) {
             CacheDataSource.Factory()
                 .setCache(cache as Cache)
                 .setUpstreamDataSourceFactory(httpFactory)
@@ -155,6 +156,11 @@ fun PlayerScreen(
         } else {
             httpFactory
         }
+        // Route by URI scheme. DefaultDataSource sends file:// (downloaded episodes)
+        // to FileDataSource and http(s):// streaming to the cache+auth upstream above.
+        // Previously the media source used the HTTP-only factory directly, so every
+        // downloaded file:// episode failed to open → black screen / infinite load.
+        val dataSourceFactory = DefaultDataSource.Factory(context, remoteFactory)
         // Add software FFmpeg renderers AFTER the platform ones (MODE_ON, not PREFER):
         // hardware decoders stay first for AAC/AC3/video, and FFmpeg is used only as a
         // fallback for formats with no hardware decoder — i.e. E-AC3/DTS/TrueHD. PREFER
