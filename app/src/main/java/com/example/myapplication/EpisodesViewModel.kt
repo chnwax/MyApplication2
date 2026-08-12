@@ -24,6 +24,7 @@ class EpisodesViewModel @Inject constructor(
     private val jikanService: JikanService,
     private val bannerService: BannerService,
     private val notificationManager: DownloadNotificationManager,
+    private val seasonsCache: SeasonsCacheStore,
     val thumbnailRepository: ThumbnailRepository
 ) : ViewModel() {
 
@@ -53,6 +54,11 @@ class EpisodesViewModel @Inject constructor(
     private var currentSeriesName: String = ""
     private var rawSeasons: List<SeasonInfo> = emptyList()
 
+    // Offline: the list is shown for downloaded episodes only, but the underlying
+    // _currentEpisodeFiles still holds the FULL cached layout so each row keeps its
+    // true global index (and therefore the correct watched flag).
+    private var offlineDownloadedOnly: Boolean = false
+
     // One WorkInfo observer per unique download, keyed by "series::file".
     private val observationJobs = mutableMapOf<String, Job>()
 
@@ -81,13 +87,22 @@ class EpisodesViewModel @Inject constructor(
         thumbnailRepository.setActiveSeries(seriesName)
         _banner.value = null
         viewModelScope.launch {
-            val src = BannerSource.from(settingsStore.heroBannerSource.first(), BannerSource.DEFAULT_HERO)
             _banner.value = bannerService.chosen(seriesName)
-                ?: runCatching { bannerService.fetch(seriesName, src) }.getOrNull()
+            if (_banner.value == null && !settingsStore.offlineMode.first()) {
+                val src = BannerSource.from(settingsStore.heroBannerSource.first(), BannerSource.DEFAULT_HERO)
+                _banner.value = runCatching { bannerService.fetch(seriesName, src) }.getOrNull()
+            }
         }
         viewModelScope.launch {
             _posterPath.value = imageStore.getLocalPath(seriesName)
             _episodesScreenState.update { it.copy(isLoading = true, error = null) }
+
+            // Offline mode: never touch the server — rebuild from the cached layout.
+            if (settingsStore.offlineMode.first()) {
+                showOfflineEpisodes(seriesName, error = null)
+                return@launch
+            }
+
             try {
                 val url     = settingsStore.serverUrl.first()
                 val authHdr = settingsStore.authHeader.first()
@@ -97,9 +112,9 @@ class EpisodesViewModel @Inject constructor(
                 }
                 val seasons = apiService.fetchSeasons(url, seriesName, authHdr)
                 rawSeasons = seasons
-                val files = seasons.flatMap { s ->
-                    s.episodes.map { ep -> if (s.name.isEmpty()) ep else "${s.name}/$ep" }
-                }
+                seasonsCache.put(seriesName, seasons)   // keep the offline layout warm
+                offlineDownloadedOnly = false
+                val files = seasons.toEpisodeFiles()
                 _currentEpisodeFiles.value = files
                 val seasonNames = seasons.map { it.name }.filter { it.isNotEmpty() }
                 buildEpisodesUiState(seriesName, files)
@@ -110,43 +125,74 @@ class EpisodesViewModel @Inject constructor(
             } catch (e: Exception) {
                 val reason = "${e.javaClass.simpleName}: ${e.message?.take(300)}"
                 android.util.Log.e("EpisodesVM", "fetchSeasons failed: $reason")
-                val downloadedEps = downloadService.listDownloads()[seriesName]
-                if (!downloadedEps.isNullOrEmpty()) {
-                    val files = downloadedEps.map { it.filename }
-                    _currentEpisodeFiles.value = files
-                    val seasonNames = files
-                        .map { it.substringBeforeLast("/", "") }
-                        .filter { it.isNotEmpty() }
-                        .distinct()
-                    buildEpisodesUiState(seriesName, files)
-                    _episodesScreenState.update { prev ->
-                        prev.copy(isLoading = false, error = "Server error (showing downloads):\n$reason", seasons = seasonNames, selectedSeason = "")
-                    }
-                    autoSelectActiveSeason(seriesName, files, seasonNames)
-                } else {
-                    _episodesScreenState.update { it.copy(isLoading = false, error = "BŁĄD: $reason") }
-                }
+                showOfflineEpisodes(seriesName, error = "Server error (showing downloads):\n$reason")
             }
         }
     }
 
+    // Build the episode list without the server. Prefers the cached full season layout so
+    // each downloaded episode keeps its TRUE global index (and thus the right watched flag);
+    // the display is then filtered to downloaded episodes only. Falls back to the downloaded
+    // files alone only if this series was never opened online (no cached layout) — indexes
+    // can't be recovered then, but the episodes are at least watchable.
+    private suspend fun showOfflineEpisodes(seriesName: String, error: String?) {
+        val cached    = seasonsCache.get(seriesName)
+        val downloads = downloadService.listDownloads()[seriesName].orEmpty()
+
+        if (cached.isEmpty() && downloads.isEmpty()) {
+            _episodesScreenState.update {
+                it.copy(isLoading = false, error = error ?: "Tryb offline — brak pobranych odcinków.")
+            }
+            return
+        }
+
+        val files: List<String>
+        if (cached.isNotEmpty()) {
+            files = cached.toEpisodeFiles()
+            rawSeasons = cached
+            offlineDownloadedOnly = true
+        } else {
+            files = downloads.map { it.filename }
+            rawSeasons = emptyList()
+            offlineDownloadedOnly = false
+        }
+        _currentEpisodeFiles.value = files
+
+        // Season chips reflect only seasons that actually have downloads.
+        val all = buildAllEpisodes(seriesName, files)
+        val downloadedSeasons = all.filter { it.isDownloaded }
+            .map { it.seasonName }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+        buildEpisodesUiState(seriesName, files)
+        _episodesScreenState.update { prev ->
+            prev.copy(isLoading = false, error = error, seasons = downloadedSeasons, selectedSeason = "")
+        }
+        autoSelectActiveSeason(seriesName, files, downloadedSeasons)
+    }
+
     fun selectSeason(seasonName: String) {
         val all     = buildAllEpisodes(currentSeriesName, _currentEpisodeFiles.value)
-        val visible = if (seasonName.isEmpty()) all else all.filter { it.seasonName == seasonName }
-        _episodesScreenState.update { it.copy(selectedSeason = seasonName, episodes = visible) }
+        val bySeason = if (seasonName.isEmpty()) all else all.filter { it.seasonName == seasonName }
+        _episodesScreenState.update { it.copy(selectedSeason = seasonName, episodes = applyVisibilityFilter(bySeason)) }
     }
 
     private fun autoSelectActiveSeason(seriesName: String, files: List<String>, seasonNames: List<String>) {
         if (seasonNames.size <= 1) return
         val all    = buildAllEpisodes(seriesName, files)
         val target = seasonNames.firstOrNull { season ->
-            all.filter { it.seasonName == season }.any { !it.progress.watched }
+            applyVisibilityFilter(all.filter { it.seasonName == season }).any { !it.progress.watched }
         } ?: return
         _episodesScreenState.update { prev ->
-            val visible = all.filter { it.seasonName == target }
-            prev.copy(selectedSeason = target, episodes = visible)
+            val bySeason = all.filter { it.seasonName == target }
+            prev.copy(selectedSeason = target, episodes = applyVisibilityFilter(bySeason))
         }
     }
+
+    // Offline shows only downloaded rows; online shows everything.
+    private fun applyVisibilityFilter(list: List<EpisodeUiState>): List<EpisodeUiState> =
+        if (offlineDownloadedOnly) list.filter { it.isDownloaded } else list
 
     private fun buildAllEpisodes(seriesName: String, files: List<String>): List<EpisodeUiState> {
         val seriesProgress = progressRepository.progress.value.series[seriesName]
@@ -176,8 +222,8 @@ class EpisodesViewModel @Inject constructor(
     private fun buildEpisodesUiState(seriesName: String, files: List<String>) {
         val all      = buildAllEpisodes(seriesName, files)
         val selected = _episodesScreenState.value.selectedSeason
-        val visible  = if (selected.isEmpty()) all else all.filter { it.seasonName == selected }
-        _episodesScreenState.update { it.copy(episodes = visible) }
+        val bySeason = if (selected.isEmpty()) all else all.filter { it.seasonName == selected }
+        _episodesScreenState.update { it.copy(episodes = applyVisibilityFilter(bySeason)) }
     }
 
     private fun cleanEpisodeName(filename: String): String {

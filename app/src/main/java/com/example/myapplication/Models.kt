@@ -14,6 +14,12 @@ data class SeasonInfo(
     val episodes: List<String>
 )
 
+// Flatten seasons into the ordered relative-path list the rest of the app indexes by.
+// The ORDER here is load-bearing: watch progress is keyed by an episode's position in
+// this list, so the same seasons must always flatten the same way.
+fun List<SeasonInfo>.toEpisodeFiles(): List<String> =
+    flatMap { s -> s.episodes.map { ep -> if (s.name.isEmpty()) ep else "${s.name}/$ep" } }
+
 // ── Jikan / MAL models ────────────────────────────────────────────────────────
 
 data class JikanAnimeInfo(

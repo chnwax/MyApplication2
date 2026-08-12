@@ -16,6 +16,7 @@ class PlayerViewModel @Inject constructor(
     private val apiService: ApiService,
     private val downloadService: DownloadService,
     private val settingsStore: SettingsStore,
+    private val seasonsCache: SeasonsCacheStore,
     val progressRepository: ProgressRepository
 ) : ViewModel() {
 
@@ -114,20 +115,33 @@ class PlayerViewModel @Inject constructor(
         if (_playerState.value.seriesName == seriesName && episodeFiles.isNotEmpty()) {
             return episodeFiles
         }
+        // Offline: use the cached full layout so episodeIndex matches the list screen and
+        // progress writes land on the right episode (never the downloaded-only subset,
+        // whose shifted indexes would corrupt other seasons' watched state).
+        if (settingsStore.offlineNow) {
+            val files = offlineEpisodeFiles(seriesName)
+            episodeFiles = files
+            return files
+        }
         val url     = settingsStore.serverUrl.first()
         val authHdr = settingsStore.authHeader.first()
         return try {
             val seasons = apiService.fetchSeasons(url, seriesName, authHdr)
-            val files = seasons.flatMap { s ->
-                s.episodes.map { ep -> if (s.name.isEmpty()) ep else "${s.name}/$ep" }
-            }
+            seasonsCache.put(seriesName, seasons)   // keep the offline layout warm
+            val files = seasons.toEpisodeFiles()
             episodeFiles = files
             files
         } catch (e: Exception) {
-            val downloaded = downloadService.listDownloads()[seriesName]?.map { it.filename }
-                ?: emptyList()
-            if (downloaded.isNotEmpty()) episodeFiles = downloaded
-            downloaded
+            val files = offlineEpisodeFiles(seriesName)
+            if (files.isNotEmpty()) episodeFiles = files
+            files
+        }
+    }
+
+    private suspend fun offlineEpisodeFiles(seriesName: String): List<String> {
+        val cached = seasonsCache.get(seriesName).toEpisodeFiles()
+        return cached.ifEmpty {
+            downloadService.listDownloads()[seriesName]?.map { it.filename } ?: emptyList()
         }
     }
 
