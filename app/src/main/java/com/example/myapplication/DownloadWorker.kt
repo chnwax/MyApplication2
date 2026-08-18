@@ -23,6 +23,8 @@ class DownloadWorker(
         fun downloadService(): DownloadService
         fun notificationManager(): DownloadNotificationManager
         fun settingsStore(): SettingsStore
+        fun apiService(): ApiService
+        fun segmentsCache(): SegmentsCacheStore
     }
 
     companion object {
@@ -91,6 +93,12 @@ class DownloadWorker(
 
         return when {
             result.isSuccess -> {
+                // Network is up now — grab intro/outro markers so auto-skip works offline
+                // even for episodes never played online. Best-effort; empty results skipped.
+                runCatching {
+                    val seg = deps.apiService().fetchTracks(baseUrl, seriesName, filename, authHeader)
+                    if (seg != EpisodeSegments()) deps.segmentsCache().put(seriesName, filename, seg)
+                }
                 notifManager.done(seriesName, filename)
                 Result.success()
             }

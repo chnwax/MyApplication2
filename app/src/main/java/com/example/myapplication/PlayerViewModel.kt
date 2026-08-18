@@ -17,6 +17,7 @@ class PlayerViewModel @Inject constructor(
     private val downloadService: DownloadService,
     private val settingsStore: SettingsStore,
     private val seasonsCache: SeasonsCacheStore,
+    private val segmentsCache: SegmentsCacheStore,
     val progressRepository: ProgressRepository
 ) : ViewModel() {
 
@@ -78,6 +79,11 @@ class PlayerViewModel @Inject constructor(
             _segments.value = EpisodeSegments()
             segmentsFetchJob?.cancel()
             segmentsFetchJob = viewModelScope.launch {
+                // Offline: markers come from the local cache (written at download/play time).
+                if (settingsStore.offlineNow) {
+                    _segments.value = segmentsCache.get(seriesName, filename)
+                    return@launch
+                }
                 val url  = settingsStore.serverUrl.first()
                 val auth = settingsStore.authHeader.first()
                 // Retry: przy auto-przejściu na następny odcinek serwer (Pi) bywa
@@ -91,10 +97,13 @@ class PlayerViewModel @Inject constructor(
                     }
                     if (seg != EpisodeSegments()) {
                         _segments.value = seg
+                        segmentsCache.put(seriesName, filename, seg)   // warm cache for offline
                         return@launch
                     }
                     if (attempt < 3) delay(3_000)
                 }
+                // Server gave nothing after retries — fall back to any cached copy.
+                _segments.value = segmentsCache.get(seriesName, filename)
             }
 
             // Prefetch: ogrzej cache ffprobe na Pi dla NASTĘPNEGO odcinka w trakcie
@@ -102,11 +111,15 @@ class PlayerViewModel @Inject constructor(
             // ze startem streamu (Pi Zero W + USB HDD) i znaczniki ładują się ~30 s.
             segmentsPrefetchJob?.cancel()
             segmentsPrefetchJob = viewModelScope.launch {
+                if (settingsStore.offlineNow) return@launch
                 val nextFilename = files.getOrNull(episodeIndex + 1) ?: return@launch
                 delay(20_000)  // najpierw niech stream bieżącego się ustabilizuje
                 val url  = settingsStore.serverUrl.first()
                 val auth = settingsStore.authHeader.first()
-                try { apiService.fetchTracks(url, seriesName, nextFilename, auth) } catch (_: Exception) {}
+                try {
+                    val seg = apiService.fetchTracks(url, seriesName, nextFilename, auth)
+                    if (seg != EpisodeSegments()) segmentsCache.put(seriesName, nextFilename, seg)
+                } catch (_: Exception) {}
             }
         }
     }
