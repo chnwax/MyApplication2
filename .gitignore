@@ -21,3 +21,6 @@ local.properties
 *.jks
 *.keystore
 keystore.properties
+# agent skills and IDE config — local tooling, not part of the app
+/.agents/
+/.idea/vcs.xml
