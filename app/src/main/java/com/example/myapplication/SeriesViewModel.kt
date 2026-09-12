@@ -22,10 +22,23 @@ class SeriesViewModel @Inject constructor(
     private val jikanService: JikanService,
     private val bannerService: BannerService,
     private val progressRepository: ProgressRepository,
-    private val thumbnailRepository: ThumbnailRepository
+    private val thumbnailRepository: ThumbnailRepository,
+    private val watchHistory: WatchHistoryStore,
+    private val seasonsCache: SeasonsCacheStore
 ) : ViewModel() {
 
+    // Układ sezonów z lokalnego cache'u — pozwala pokazać nazwę sezonu przy
+    // kartach „w toku" bez odpytywania serwera o każdą serię z osobna.
+    private val _seasonLayouts = MutableStateFlow<Map<String, List<SeasonInfo>>>(emptyMap())
+    val seasonLayouts: StateFlow<Map<String, List<SeasonInfo>>> = _seasonLayouts.asStateFlow()
+
     val progress: StateFlow<AppProgress> = progressRepository.progress
+
+    /** Dziennik „kiedy oglądane" — najnowsze na początku. */
+    val history: StateFlow<List<HistoryEntry>> = watchHistory.entries
+
+    fun forgetHistory(seriesName: String) = watchHistory.forget(seriesName)
+    fun clearHistory() = watchHistory.clear()
     val progressLoaded: StateFlow<Boolean> = progressRepository.isLoadedFlow
 
     // Drives the modal loading overlay while the user's bulk thumbnail fetch runs.
@@ -42,6 +55,10 @@ class SeriesViewModel @Inject constructor(
 
     private val _seriesImageUrls = MutableStateFlow<Map<String, String?>>(emptyMap())
     val seriesImageUrls: StateFlow<Map<String, String?>> = _seriesImageUrls.asStateFlow()
+
+    // Serie, które mają cokolwiek pobrane — filtr „Pobrane" w Zbiorze.
+    private val _downloadedSeries = MutableStateFlow<Set<String>>(emptySet())
+    val downloadedSeries: StateFlow<Set<String>> = _downloadedSeries.asStateFlow()
 
     val serverUrl: StateFlow<String> = settingsStore.serverUrl
         .stateIn(viewModelScope, SharingStarted.Eagerly, SettingsStore.DEFAULT_URL)
@@ -207,6 +224,9 @@ class SeriesViewModel @Inject constructor(
     }
 
     init {
+        viewModelScope.launch {
+            _seasonLayouts.value = runCatching { seasonsCache.load() }.getOrDefault(emptyMap())
+        }
         // Zmiana źródła w ustawieniach → przeładuj grafiki (hero + Kontynuuj)
         viewModelScope.launch {
             continueSource.collect {
@@ -270,6 +290,7 @@ class SeriesViewModel @Inject constructor(
         viewModelScope.launch {
             _seriesScreenState.update { it.copy(isLoading = true, error = null) }
             val downloaded = downloadService.listDownloads()
+            _downloadedSeries.value = downloaded.keys.toSet()
 
             // Offline mode: never touch the server — show downloads only.
             if (settingsStore.offlineMode.first()) {

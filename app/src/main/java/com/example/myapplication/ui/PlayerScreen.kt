@@ -1,52 +1,74 @@
+@file:OptIn(ExperimentalFoundationApi::class)
+
 package com.example.myapplication.ui
 
 import android.app.Activity
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.horizontalDrag
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material3.*
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Forward10
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Replay10
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.outlined.ClosedCaption
+import androidx.compose.material.icons.outlined.FormatListNumbered
+import androidx.compose.material.icons.outlined.ScreenRotation
+import androidx.compose.material.icons.outlined.Speed
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
@@ -61,25 +83,28 @@ import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.PlayerView
-import androidx.hilt.navigation.compose.hiltViewModel
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.myapplication.AnimeApp
 import com.example.myapplication.EpisodeSegment
 import com.example.myapplication.EpisodeSegments
-import com.example.myapplication.activeAt
 import com.example.myapplication.PlayerViewModel
+import com.example.myapplication.prettyEpisodeName
 import com.example.myapplication.TrackPrefsStore
+import com.example.myapplication.activeAt
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
-// ── Design tokens ─────────────────────────────────────────────────────────────
-
-private val PlayerRed = Color(0xFFE50914)
-private val PlayerBg  = Color(0xFF000000)
-
-// ── Track model ───────────────────────────────────────────────────────────────
+// ═════════════════════════════════════════════════════════════════════════════
+//  PLAYER
+//
+//  Obraz jest ekranem. Sterowanie wygasza się po 3,5 s i wraca po dotknięciu.
+//  Dwa osobne układy: poziomy (pełny kadr, nakładka) i pionowy (kadr u góry,
+//  panel sterowania i lista odcinków pod spodem). Gesty: podwójne dotknięcie
+//  po bokach przewija ±10 s, dotknięcie gdziekolwiek pokazuje/chowa sterowanie.
+//  Jasność i głośność zostają przy systemie — od tego są przyciski telefonu.
+// ═════════════════════════════════════════════════════════════════════════════
 
 data class TrackOption(
     val groupIndex: Int,
@@ -88,7 +113,28 @@ data class TrackOption(
     val isSelected: Boolean
 )
 
-// ── Player Screen ─────────────────────────────────────────────────────────────
+private val SegColors = mapOf(
+    "prologue" to Color(0xFFF87171),
+    "intro"    to Color(0xFFFBBF24),
+    "opening"  to Color(0xFF38BDF8),
+    "outro"    to Color(0xFF818CF8),
+    "ending"   to Color(0xFFF472B6),
+    "credits"  to Color(0xFF34D399),
+    "epilogue" to Color(0xFFFB923C),
+)
+
+/**
+ * Przycisk „POMIŃ …" przeżywa schowanie sterowania: stoi jeszcze sekundę w pełnej
+ * widoczności, a dopiero potem gaśnie przez pół sekundy. Przez cały ten czas
+ * działa, więc da się go trafić długo po zniknięciu paska.
+ */
+private const val SKIP_HOLD_MS = 1_000
+private const val SKIP_FADE_MS = 500
+
+private val SegLabels = listOf(
+    "prologue" to "Prolog", "intro" to "Intro", "opening" to "Opening",
+    "outro" to "Outro", "ending" to "Ending", "credits" to "Napisy", "epilogue" to "Epilog"
+)
 
 @Composable
 fun PlayerScreen(
@@ -104,10 +150,22 @@ fun PlayerScreen(
     val authHeader     by viewModel.authHeader.collectAsStateWithLifecycle()
     val segments       by viewModel.segments.collectAsStateWithLifecycle()
     val autoSkip       by viewModel.autoSkip.collectAsStateWithLifecycle()
+    val episodeFiles   by viewModel.episodeList.collectAsStateWithLifecycle()
     val scope          = rememberCoroutineScope()
     val trackPrefs     = remember { TrackPrefsStore(context) }
+    val haptics        = rememberHaptics()
+
+    val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+
+    // Orientacja: wchodzimy w poziom (tak ogląda się seriale), ale użytkownik może
+    // przełączyć na pion — wtedy dostaje inny, własny układ sterowania.
+    var wantLandscape by remember { mutableStateOf(true) }
+    LaunchedEffect(wantLandscape) {
+        activity?.requestedOrientation =
+            if (wantLandscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+    }
     DisposableEffect(Unit) {
-        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         onDispose {
             // Back to portrait — menu is portrait-locked (matches manifest default).
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
@@ -117,11 +175,19 @@ fun PlayerScreen(
         }
     }
 
-    DisposableEffect(Unit) {
+    // Poziom = pełny kadr (paski systemowe schowane, wracają gestem). Pion ma
+    // własny układ z belką pod paskiem stanu, więc tam paski zostają widoczne.
+    LaunchedEffect(isLandscape) {
         val ctrl = activity?.window?.insetsController
-        ctrl?.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
         ctrl?.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        onDispose { ctrl?.show(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars()) }
+        if (isLandscape) ctrl?.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+        else             ctrl?.show(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            activity?.window?.insetsController
+                ?.show(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+        }
     }
 
     LaunchedEffect(seriesName, episodeIndex) {
@@ -196,8 +262,7 @@ fun PlayerScreen(
 
     var audioTracks    by remember { mutableStateOf<List<TrackOption>>(emptyList()) }
     var subtitleTracks by remember { mutableStateOf<List<TrackOption>>(emptyList()) }
-    var showTrackPanel by remember { mutableStateOf(false) }
-    var playbackSpeed  by remember { mutableStateOf(1f) }
+    var playbackSpeed  by remember { mutableFloatStateOf(1f) }
 
     fun refreshTracks() {
         val tracks = exoPlayer.currentTracks
@@ -228,7 +293,7 @@ fun PlayerScreen(
     var playbackError     by remember { mutableStateOf<String?>(null) }
     var skipCooldown      by remember { mutableStateOf(false) }
     var prefsApplied      by remember { mutableStateOf(false) }
-    var autoRetryCount    by remember { mutableStateOf(0) }
+    var autoRetryCount    by remember { mutableIntStateOf(0) }
     LaunchedEffect(playerState.mediaUri) { prefsApplied = false; playbackError = null; autoRetryCount = 0 }
 
     LaunchedEffect(audioTracks, subtitleTracks) {
@@ -364,8 +429,8 @@ fun PlayerScreen(
 
     // ── Playback state ────────────────────────────────────────────────────────
 
-    var isPlaying         by remember { mutableStateOf(true) }
-    var buffering         by remember { mutableStateOf(false) }
+    var isPlaying by remember { mutableStateOf(true) }
+    var buffering by remember { mutableStateOf(false) }
 
     // Gate screen-on flag on actual playback state. The screen is the single
     // largest battery consumer — keeping it forced-on during pause/error/buffering
@@ -447,246 +512,363 @@ fun PlayerScreen(
         onDispose { viewModel.onPlayerClosed() }
     }
 
-    // ── Controls visibility ───────────────────────────────────────────────────
+    // ── Widoczność sterowania ─────────────────────────────────────────────────
 
     var controlsVisible by remember { mutableStateOf(true) }
+    var panel           by remember { mutableStateOf<PlayerPanelKind?>(null) }
     var hideJob         by remember { mutableStateOf<Job?>(null) }
 
     fun scheduleHide() {
         hideJob?.cancel()
         hideJob = scope.launch {
             delay(3_500)
-            if (!showTrackPanel) controlsVisible = false
+            if (panel == null) controlsVisible = false
         }
     }
-
     fun showControls() { controlsVisible = true; scheduleHide() }
     LaunchedEffect(Unit) { scheduleHide() }
 
-    // ── Center flash ──────────────────────────────────────────────────────────
+    // ── Nakładki gestów: przewijanie, jasność, głośność ───────────────────────
 
-    var flashVisible  by remember { mutableStateOf(false) }
-    var flashIsPaused by remember { mutableStateOf(false) }
+    var seekBadge     by remember { mutableIntStateOf(0) }      // sekundy, +/-
+    var seekBadgeSide by remember { mutableIntStateOf(0) }      // -1 lewo, 1 prawo
 
-    val flashAlpha by animateFloatAsState(
-        targetValue   = if (flashVisible) 1f else 0f,
-        animationSpec = tween(if (flashVisible) 80 else 380),
-        label = "flashAlpha"
-    )
-
-    fun triggerFlash(paused: Boolean) {
-        flashIsPaused = paused
-        flashVisible  = true
-        scope.launch { delay(550); flashVisible = false }
+    LaunchedEffect(seekBadge) {
+        if (seekBadge != 0) { delay(800); seekBadge = 0 }
     }
 
-    val episodeTitle = run {
-        val raw = playerState.episodeFilename
-        val seasonPart = if (raw.contains("/")) "  " + raw.substringBefore("/").trim() else ""
-        "Odcinek ${playerState.episodeIndex + 1}$seasonPart"
+    fun seekBy(deltaMs: Long) {
+        val dur = exoPlayer.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
+        exoPlayer.seekTo((exoPlayer.currentPosition + deltaMs).coerceIn(0L, dur))
     }
+
+    val episodeTitle = remember(playerState.episodeFilename, playerState.episodeIndex) {
+        prettyEpisodeName(playerState.episodeFilename, playerState.seriesName, playerState.episodeIndex)
+    }
+    val seasonLabel = remember(playerState.episodeFilename) {
+        playerState.episodeFilename.substringBeforeLast('/', "").takeIf { it.isNotBlank() }
+    }
+
+    BackHandler {
+        if (panel != null) panel = null
+        else { exoPlayer.pause(); viewModel.onPlayerClosed(); onBack() }
+    }
+
 
     // ── UI ────────────────────────────────────────────────────────────────────
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(PlayerBg)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication        = null
-            ) {
-                if (showTrackPanel) { showTrackPanel = false; return@clickable }
-                if (controlsVisible) { hideJob?.cancel(); controlsVisible = false }
-                else showControls()
+    val pos = rememberPlayerPosition(
+        exoPlayer      = exoPlayer,
+        segments       = segments,
+        autoSkip       = autoSkip,
+        isSkipCooldown = { skipCooldown },
+        onSaveProgress = { p, d -> viewModel.onPlaybackPositionChanged(p, d) }
+    )
+
+    val data = ControlsData(
+        seriesName    = playerState.seriesName,
+        episodeTitle  = episodeTitle,
+        seasonLabel   = seasonLabel,
+        episodeIndex  = playerState.episodeIndex,
+        totalEpisodes = playerState.totalEpisodes,
+        isPlaying     = isPlaying,
+        segments      = segments,
+        speed         = playbackSpeed,
+        subsOn        = subtitlesEnabled,
+        hasTracks     = audioTracks.size > 1 || subtitleTracks.isNotEmpty()
+    )
+
+    val actions = ControlsActions(
+        onBack        = { exoPlayer.pause(); viewModel.onPlayerClosed(); onBack() },
+        onPlayPause   = {
+            if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+            haptics.tick(); scheduleHide()
+        },
+        onSeek        = { v -> pos.beginDrag(v) },
+        onSeekDone    = { v -> pos.endDrag(exoPlayer, v); scheduleHide() },
+        onBack10      = { seekBy(-10_000); scheduleHide() },
+        onFwd10       = { seekBy(10_000); scheduleHide() },
+        onPrevEpisode = {
+            val prev = playerState.episodeIndex - 1
+            if (prev >= 0) {
+                haptics.confirm()
+                viewModel.preparePlayer(playerState.seriesName, prev)
+                scheduleHide()
             }
-    ) {
-        AndroidView(
-            factory = { ctx ->
-                PlayerView(ctx).apply {
-                    player = exoPlayer
-                    useController = false
-                    setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
-                }
-            },
-            update = { view -> view.player = exoPlayer },
-            modifier = Modifier.fillMaxSize()
-        )
+        },
+        onNextEpisode = { haptics.confirm(); viewModel.onEpisodeCompleted(); scheduleHide() },
+        onPanel       = { kind -> panel = kind; hideJob?.cancel(); controlsVisible = true },
+        onRotate      = { wantLandscape = !wantLandscape; haptics.tick(); scheduleHide() },
+        onInteract    = { scheduleHide() }
+    )
 
-        if (buffering) {
-            CircularProgressIndicator(
-                modifier    = Modifier.size(48.dp).align(Alignment.Center),
-                color       = PlayerRed,
-                strokeWidth = 3.dp
+    val onToggleControls: () -> Unit = {
+        if (panel != null) panel = null
+        else if (controlsVisible) { hideJob?.cancel(); controlsVisible = false }
+        else showControls()
+    }
+
+    val onRetry: () -> Unit = {
+        playbackError  = null
+        autoRetryCount = 0  // manual reset — user explicitly chose to retry
+        exoPlayer.prepare()
+        exoPlayer.playWhenReady = true
+    }
+
+    val onSeekLeft: () -> Unit = {
+        seekBy(-10_000)
+        seekBadgeSide = -1
+        seekBadge = if (seekBadge < 0) seekBadge - 10 else -10
+        haptics.tick()
+        if (controlsVisible) scheduleHide()
+    }
+
+    val onSeekRight: () -> Unit = {
+        seekBy(10_000)
+        seekBadgeSide = 1
+        seekBadge = if (seekBadge > 0) seekBadge + 10 else 10
+        haptics.tick()
+        if (controlsVisible) scheduleHide()
+    }
+
+    val onSkipSegment: (Double) -> Unit = { endSec ->
+        skipCooldown = true
+        haptics.confirm()
+        exoPlayer.seekTo((endSec * 1000).toLong() + 500L)
+        if (controlsVisible) showControls()
+        scope.launch { delay(2_000); skipCooldown = false }
+    }
+
+    Box(Modifier.fillMaxSize().background(if (isLandscape) Color.Black else ColorBackground)) {
+
+        if (isLandscape) {
+            VideoStage(
+                modifier         = Modifier.fillMaxSize(),
+                exoPlayer        = exoPlayer,
+                buffering        = buffering,
+                error            = playbackError,
+                seekBadge        = seekBadge,
+                seekBadgeSide    = seekBadgeSide,
+                onRetry          = onRetry,
+                onToggleControls = onToggleControls,
+                onSeekLeft       = onSeekLeft,
+                onSeekRight      = onSeekRight
             )
-        }
 
-        if (playbackError != null) {
-            Column(
-                modifier            = Modifier.align(Alignment.Center),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Icon(
-                    imageVector        = Icons.Default.Warning,
-                    contentDescription = null,
-                    tint               = PlayerRed,
-                    modifier           = Modifier.size(48.dp)
-                )
-                Spacer(Modifier.height(12.dp))
-                Text(
-                    text      = playbackError ?: "",
-                    color     = Color.White,
-                    fontSize  = 14.sp,
-                    textAlign = TextAlign.Center,
-                    modifier  = Modifier.padding(horizontal = 32.dp)
-                )
-                Spacer(Modifier.height(16.dp))
-                OutlinedButton(
-                    onClick = {
-                        playbackError = null
-                        autoRetryCount = 0  // manual reset — user explicitly chose to retry
-                        exoPlayer.prepare()
-                        exoPlayer.playWhenReady = true
-                    },
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.45f)),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
-                    shape  = RoundedCornerShape(8.dp)
+            // Sterowanie nie znika skokiem — wygasza się i wraca po dotknięciu.
+            val controlsAlpha by animateFloatAsState(
+                targetValue   = if (controlsVisible) 1f else 0f,
+                animationSpec = tween(
+                    durationMillis = if (controlsVisible) K.ENTER else 280,
+                    easing         = K.EaseOut
+                ),
+                label = "controlsFade"
+            )
+            if (controlsAlpha > 0.01f) {
+                Box(Modifier.fillMaxSize().graphicsLayer { alpha = controlsAlpha }) {
+                    LandscapeControls(data = data, actions = actions, pos = pos)
+                }
+            }
+
+            SkipOverlay(
+                pos       = pos,
+                cooldown  = skipCooldown,
+                uiVisible = controlsVisible,
+                modifier  = Modifier
+                    .align(Alignment.BottomEnd)
+                    // Przycisk pokazuje się już tylko razem ze sterowaniem, więc trzyma stałą
+                    // wysokość — inaczej „uciekałby" w dół w trakcie wygaszania.
+                    // 62 dp = tuż nad wierszem z czasem, bez zachodzenia na niego.
+                    .padding(end = K.gutter, bottom = 62.dp),
+                onSkip   = onSkipSegment
+            )
+        } else {
+            Column(Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = statusBarInset())
+                        .height(44.dp)
+                        .padding(horizontal = K.s2),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Ponów", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    KIconButton(Icons.AutoMirrored.Filled.ArrowBack, "Wstecz",
+                        size = 44.dp, onClick = actions.onBack)
+                    Spacer(Modifier.weight(1f))
+                    KIconButton(Icons.Outlined.ScreenRotation, "Pełny ekran",
+                        size = 44.dp, onClick = actions.onRotate)
                 }
-            }
-        }
 
-        Box(
-            modifier = Modifier
-                .size(80.dp)
-                .align(Alignment.Center)
-                .alpha(flashAlpha)
-                .background(Color.Black.copy(alpha = 0.55f), CircleShape),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector        = if (flashIsPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
-                contentDescription = null,
-                tint               = Color.White,
-                modifier           = Modifier.size(38.dp)
-            )
-        }
-
-        PlayerPositionTracker(
-            exoPlayer      = exoPlayer,
-            segments       = segments,
-            autoSkip       = autoSkip,
-            isSkipCooldown = { skipCooldown },
-            onSaveProgress = { pos, dur -> viewModel.onPlaybackPositionChanged(pos, dur) }
-        ) { posMs, durMs, sliderPos, activeSeg, seekTo, seekDone ->
-            if (activeSeg != null && controlsVisible && !skipCooldown) {
-                Box(modifier = Modifier.fillMaxSize()) {
-                    SkipSegmentButton(
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(end = 20.dp, bottom = 90.dp),
-                        onClick = {
-                            skipCooldown = true
-                            exoPlayer.seekTo((activeSeg.second.end * 1000).toLong() + 500L)
-                            showControls()
-                            scope.launch { delay(2_000); skipCooldown = false }
-                        }
+                Box(Modifier.fillMaxWidth()) {
+                    VideoStage(
+                        modifier         = Modifier.fillMaxWidth().aspectRatio(16f / 9f),
+                        exoPlayer        = exoPlayer,
+                        buffering        = buffering,
+                        error            = playbackError,
+                        seekBadge        = seekBadge,
+                        seekBadgeSide    = seekBadgeSide,
+                        onRetry          = onRetry,
+                        onToggleControls = onToggleControls,
+                        onSeekLeft       = onSeekLeft,
+                        onSeekRight      = onSeekRight
+                    )
+                    SkipOverlay(
+                        pos       = pos,
+                        cooldown  = skipCooldown,
+                        // Pion nie chowa panelu, więc przycisk nie ma za czym znikać.
+                        uiVisible = true,
+                        modifier  = Modifier.align(Alignment.BottomEnd).padding(K.s3),
+                        onSkip    = onSkipSegment
                     )
                 }
+
+                PortraitPanel(
+                    modifier      = Modifier.weight(1f),
+                    data          = data,
+                    actions       = actions,
+                    pos           = pos,
+                    episodeFiles  = episodeFiles,
+                    onPickEpisode = { idx ->
+                        haptics.confirm()
+                        viewModel.preparePlayer(playerState.seriesName, idx)
+                    }
+                )
             }
-            if (controlsVisible) {
-                NetflixControls(
-                    title             = episodeTitle,
-                    seriesName        = playerState.seriesName,
-                    episodeIndex      = playerState.episodeIndex,
-                    totalEpisodes     = playerState.totalEpisodes,
-                    isPlaying         = isPlaying,
-                    sliderPosition    = sliderPos,
-                    currentPositionMs = posMs,
-                    durationMs        = durMs,
-                    segments          = segments,
-                    subtitlesEnabled  = subtitlesEnabled,
-                    hasAudioTracks    = audioTracks.size > 1,
-                    hasSubTracks      = subtitleTracks.isNotEmpty(),
-                    playbackSpeed     = playbackSpeed,
-                    autoSkip          = autoSkip,
-                    onSpeedChange     = { speed -> playbackSpeed = speed; exoPlayer.setPlaybackSpeed(speed) },
-                    onToggleAutoSkip  = { key ->
+        }
+
+        // ── Panele boczne / dolne ─────────────────────────────────────────────
+        when (panel) {
+            PlayerPanelKind.TRACKS -> PlayerPanel(
+                landscape = isLandscape,
+                label     = "Ścieżki",
+                onDismiss = { panel = null; scheduleHide() }
+            ) {
+                if (audioTracks.isNotEmpty()) {
+                    PanelLabel("Audio")
+                    audioTracks.forEach { opt ->
+                        PanelOption(opt.label, opt.isSelected) { selectAudioTrack(opt) }
+                    }
+                }
+                if (subtitleTracks.isNotEmpty()) {
+                    Spacer(Modifier.height(K.s5))
+                    PanelLabel("Napisy")
+                    PanelOption("Wyłączone", !subtitlesEnabled) { selectSubtitleTrack(null) }
+                    subtitleTracks.forEach { opt ->
+                        PanelOption(opt.label, subtitlesEnabled && opt.isSelected) { selectSubtitleTrack(opt) }
+                    }
+                }
+            }
+
+            PlayerPanelKind.SETTINGS -> PlayerPanel(
+                landscape = isLandscape,
+                label     = "Odtwarzanie",
+                onDismiss = { panel = null; scheduleHide() }
+            ) {
+                PanelLabel("Prędkość")
+                listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f).forEach { s ->
+                    PanelOption(if (s == 1f) "1×" else "${s}×", playbackSpeed == s) {
+                        playbackSpeed = s
+                        exoPlayer.setPlaybackSpeed(s)
+                    }
+                }
+                Spacer(Modifier.height(K.s5))
+                PanelLabel("Pomijaj automatycznie")
+                SegLabels.forEach { (key, label) ->
+                    PanelOption(label, key in autoSkip) {
                         viewModel.toggleAutoSkip(key)
                         val newSet = if (key in autoSkip) autoSkip - key else autoSkip + key
                         trackPrefs.setAutoSkip(newSet)
-                    },
-                    onBack            = { exoPlayer.pause(); viewModel.onPlayerClosed(); onBack() },
-                    onPlayPause = {
-                        if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                        haptics.tick()
+                    }
+                }
+            }
+
+            PlayerPanelKind.EPISODES -> PlayerPanel(
+                landscape = isLandscape,
+                label     = "Odcinki",
+                onDismiss = { panel = null; scheduleHide() }
+            ) {
+                EpisodePicker(
+                    files   = episodeFiles,
+                    series  = playerState.seriesName,
+                    current = playerState.episodeIndex,
+                    onPick  = { idx ->
+                        haptics.confirm()
+                        viewModel.preparePlayer(playerState.seriesName, idx)
+                        panel = null
                         scheduleHide()
-                    },
-                    onSeek     = { v -> seekTo(v) },
-                    onSeekDone = { v -> seekDone(v); scheduleHide() },
-                    onSkipBack = {
-                        exoPlayer.seekTo((exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L))
-                        scheduleHide()
-                    },
-                    onSkipForward = {
-                        val dur = exoPlayer.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
-                        exoPlayer.seekTo((exoPlayer.currentPosition + 10_000L).coerceAtMost(dur))
-                        scheduleHide()
-                    },
-                    onPrevEpisode = {
-                        val prev = playerState.episodeIndex - 1
-                        if (prev >= 0) { viewModel.preparePlayer(playerState.seriesName, prev); scheduleHide() }
-                    },
-                    onNextEpisode = {
-                        viewModel.onEpisodeCompleted()
-                        scheduleHide()
-                    },
-                    onShowTrackPanel = {
-                        showTrackPanel = !showTrackPanel
-                        if (showTrackPanel) hideJob?.cancel()
-                    },
-                    onInteract = { scheduleHide() }
+                    }
                 )
             }
-        }
 
-        // Netflix Audio+Subtitle two-column panel
-        if (showTrackPanel && controlsVisible) {
-            NetflixTrackPanel(
-                audioTracks    = audioTracks,
-                subtitleTracks = subtitleTracks,
-                subsEnabled    = subtitlesEnabled,
-                onSelectAudio  = { selectAudioTrack(it) },
-                onSelectSub    = { selectSubtitleTrack(it) },
-                onDismiss      = { showTrackPanel = false }
-            )
+            null -> Unit
         }
     }
 }
+// ── Model danych sterowania ───────────────────────────────────────────────────
 
-// ── Position tracker — owns poll loop; limits recomposition scope ─────────────
+private enum class PlayerPanelKind { TRACKS, SETTINGS, EPISODES }
+
+private data class ControlsData(
+    val seriesName: String,
+    val episodeTitle: String,
+    val seasonLabel: String?,
+    val episodeIndex: Int,
+    val totalEpisodes: Int,
+    val isPlaying: Boolean,
+    val segments: EpisodeSegments,
+    val speed: Float,
+    val subsOn: Boolean,
+    val hasTracks: Boolean
+)
+
+private data class ControlsActions(
+    val onBack: () -> Unit,
+    val onPlayPause: () -> Unit,
+    val onSeek: (Float) -> Unit,
+    val onSeekDone: (Float) -> Unit,
+    val onBack10: () -> Unit,
+    val onFwd10: () -> Unit,
+    val onPrevEpisode: () -> Unit,
+    val onNextEpisode: () -> Unit,
+    val onPanel: (PlayerPanelKind) -> Unit,
+    val onRotate: () -> Unit,
+    val onInteract: () -> Unit
+)
+
+// ── Pozycja odtwarzania ───────────────────────────────────────────────────────
+
+/**
+ * Uchwyt stanu pozycji. Trzymany osobno od reszty ekranu, żeby tykanie co 500 ms
+ * rekomponowało wyłącznie te elementy, które naprawdę czytają czas — a nie całą
+ * powierzchnię wideo z AndroidView i warstwą gestów.
+ */
+@Stable
+private class PlayerPosition {
+    var positionMs    by mutableLongStateOf(0L)
+    var durationMs    by mutableLongStateOf(0L)
+    var slider        by mutableFloatStateOf(0f)
+    var dragging      by mutableStateOf(false)
+    var activeSegment by mutableStateOf<Pair<String, EpisodeSegment>?>(null)
+
+    fun beginDrag(v: Float) { dragging = true; slider = v }
+
+    fun endDrag(player: ExoPlayer, v: Float) {
+        dragging = false
+        val dur = player.duration.takeIf { it > 0L } ?: 0L
+        if (dur > 0L) player.seekTo((v * dur).toLong())
+    }
+}
 
 @Composable
-private fun PlayerPositionTracker(
+private fun rememberPlayerPosition(
     exoPlayer: ExoPlayer,
     segments: EpisodeSegments,
     autoSkip: Set<String>,
-    isSkipCooldown: () -> Boolean = { false },
-    onSaveProgress: (Long, Long) -> Unit,
-    content: @Composable (
-        currentPositionMs: Long,
-        durationMs: Long,
-        sliderPosition: Float,
-        activeSegment: Pair<String, EpisodeSegment>?,
-        onSeek: (Float) -> Unit,
-        onSeekDone: (Float) -> Unit
-    ) -> Unit
-) {
-    var currentPositionMs by remember { mutableStateOf(0L) }
-    var durationMs        by remember { mutableStateOf(0L) }
-    var sliderPosition    by remember { mutableStateOf(0f) }
-    var isDragging        by remember { mutableStateOf(false) }
-    var activeSegment     by remember { mutableStateOf<Pair<String, EpisodeSegment>?>(null) }
+    isSkipCooldown: () -> Boolean,
+    onSaveProgress: (Long, Long) -> Unit
+): PlayerPosition {
+    val state = remember { PlayerPosition() }
 
     LaunchedEffect(exoPlayer, segments, autoSkip) {
         var lastAutoSkippedEnd = -1L
@@ -698,15 +880,15 @@ private fun PlayerPositionTracker(
             delay(if (playing) 500L else 1_500L)
             val pos = exoPlayer.currentPosition
             val dur = exoPlayer.duration.takeIf { it > 0L } ?: 0L
-            currentPositionMs = pos
-            durationMs        = dur
-            if (!isDragging && dur > 0L) sliderPosition = (pos.toFloat() / dur).coerceIn(0f, 1f)
+            state.positionMs = pos
+            state.durationMs = dur
+            if (!state.dragging && dur > 0L) state.slider = (pos.toFloat() / dur).coerceIn(0f, 1f)
             if (!playing) continue  // skip progress save and segment checks while paused
             ticks++
             if (ticks % 2 == 0) onSaveProgress(pos, dur)
 
             val seg = segments.activeAt(pos / 1000.0)
-            activeSegment = seg
+            state.activeSegment = seg
             if (!isSkipCooldown() && seg != null && seg.first in autoSkip) {
                 val endMs = (seg.second.end * 1000).toLong() + 500L
                 if (lastAutoSkippedEnd != endMs) {
@@ -716,257 +898,555 @@ private fun PlayerPositionTracker(
             }
         }
     }
-
-    content(
-        currentPositionMs,
-        durationMs,
-        sliderPosition,
-        activeSegment,
-        { v -> isDragging = true; sliderPosition = v },
-        { v ->
-            isDragging = false
-            val dur = exoPlayer.duration.takeIf { it > 0L } ?: 0L
-            if (dur > 0L) exoPlayer.seekTo((v * dur).toLong())
-        }
-    )
+    return state
 }
 
-// ── Netflix controls overlay ──────────────────────────────────────────────────
+// ── Powierzchnia wideo + gesty ────────────────────────────────────────────────
 
 @Composable
-private fun NetflixControls(
-    title: String,
-    seriesName: String,
-    episodeIndex: Int,
-    totalEpisodes: Int,
-    isPlaying: Boolean,
-    sliderPosition: Float,
-    currentPositionMs: Long,
-    durationMs: Long,
-    segments: EpisodeSegments,
-    subtitlesEnabled: Boolean,
-    hasAudioTracks: Boolean,
-    hasSubTracks: Boolean,
-    playbackSpeed: Float,
-    autoSkip: Set<String>,
-    onSpeedChange: (Float) -> Unit,
-    onToggleAutoSkip: (String) -> Unit,
-    onBack: () -> Unit,
-    onPlayPause: () -> Unit,
-    onSeek: (Float) -> Unit,
-    onSeekDone: (Float) -> Unit,
-    onSkipBack: () -> Unit,
-    onSkipForward: () -> Unit,
-    onPrevEpisode: () -> Unit,
-    onNextEpisode: () -> Unit,
-    onShowTrackPanel: () -> Unit,
-    onInteract: () -> Unit
+private fun VideoStage(
+    modifier: Modifier,
+    exoPlayer: ExoPlayer,
+    buffering: Boolean,
+    error: String?,
+    seekBadge: Int,
+    seekBadgeSide: Int,
+    onRetry: () -> Unit,
+    onToggleControls: () -> Unit,
+    onSeekLeft: () -> Unit,
+    onSeekRight: () -> Unit
 ) {
-    var showSettings by remember { mutableStateOf(false) }
-    Box(modifier = Modifier.fillMaxSize()) {
-
-        // Top bar
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(100.dp)
-                .align(Alignment.TopCenter)
-                .background(Brush.verticalGradient(listOf(Color.Black.copy(0.85f), Color.Transparent)))
-        ) {
-            Row(
-                modifier          = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(onClick = onBack) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, null,
-                        tint = Color.White.copy(0.92f), modifier = Modifier.size(22.dp))
+    Box(modifier.background(Color.Black)) {
+        AndroidView(
+            factory = { ctx ->
+                PlayerView(ctx).apply {
+                    player = exoPlayer
+                    useController = false
+                    setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
                 }
-                Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(seriesName, color = Color.White.copy(0.60f), fontSize = 11.sp,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
-                    Text(title, color = Color.White, fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold, maxLines = 1,
-                        overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
-                }
-                Spacer(Modifier.width(40.dp))
-            }
-        }
+            },
+            update   = { view -> view.player = exoPlayer },
+            modifier = Modifier.fillMaxSize()
+        )
 
-        // Center skip/play controls
-        Row(
-            modifier              = Modifier.align(Alignment.Center),
-            verticalAlignment     = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(72.dp)
-        ) {
-            Box(
-                modifier = Modifier.size(52.dp).clip(CircleShape)
-                    .clickable(interactionSource = remember { MutableInteractionSource() },
-                        indication = null) { onSkipBack(); onInteract() },
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.Default.Replay10, null,
-                    tint = Color.White.copy(0.90f), modifier = Modifier.size(40.dp))
-            }
+        GestureZones(
+            onToggleControls = onToggleControls,
+            onSeekLeft       = onSeekLeft,
+            onSeekRight      = onSeekRight
+        )
 
-            Box(
-                modifier = Modifier.size(68.dp)
-                    .clickable(interactionSource = remember { MutableInteractionSource() },
-                        indication = null) { onPlayPause(); onInteract() },
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector        = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                    contentDescription = null,
-                    tint               = Color.White,
-                    modifier           = Modifier.size(52.dp)
-                )
-            }
-
-            Box(
-                modifier = Modifier.size(52.dp).clip(CircleShape)
-                    .clickable(interactionSource = remember { MutableInteractionSource() },
-                        indication = null) { onSkipForward(); onInteract() },
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.Default.Forward10, null,
-                    tint = Color.White.copy(0.90f), modifier = Modifier.size(40.dp))
-            }
-        }
-
-        // Bottom area
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .align(Alignment.BottomCenter)
-                .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(0.90f))))
-                .padding(horizontal = 20.dp)
-                .padding(top = 28.dp, bottom = 14.dp)
-        ) {
-            // Time labels
-            Row(modifier = Modifier.fillMaxWidth()) {
-                Text(formatMs(currentPositionMs), color = Color.White.copy(0.80f),
-                    fontSize = 13.sp, fontFamily = FontFamily.Monospace)
-                Spacer(Modifier.weight(1f))
-                Text(formatMs(durationMs), color = Color.White.copy(0.40f),
-                    fontSize = 13.sp, fontFamily = FontFamily.Monospace)
-            }
-            Spacer(Modifier.height(6.dp))
-
-            // Progress bar — line + dot + segment markers
-            VideoProgressBar(
-                progress   = sliderPosition,
-                durationMs = durationMs,
-                segments   = segments,
-                onSeek     = { v -> onSeek(v); onInteract() },
-                onSeekDone = { v -> onSeekDone(v) },
-                modifier   = Modifier.fillMaxWidth()
+        if (buffering && error == null) {
+            CircularProgressIndicator(
+                modifier    = Modifier.size(30.dp).align(Alignment.Center),
+                color       = ColorAccent,
+                strokeWidth = 1.5.dp
             )
-            Spacer(Modifier.height(10.dp))
+        }
 
-            // Bottom row: all icons centered with equal spacing
-            Row(
-                modifier              = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(28.dp, Alignment.CenterHorizontally),
-                verticalAlignment     = Alignment.CenterVertically
+        if (error != null) {
+            Column(
+                modifier            = Modifier.align(Alignment.Center).fillMaxWidth(0.8f),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                if (episodeIndex > 0)
-                    CtrlIconBtn(Icons.Default.SkipPrevious) { onPrevEpisode(); onInteract() }
-                if (hasAudioTracks)
-                    CtrlIconBtn(Icons.Default.Audiotrack) { onShowTrackPanel(); onInteract() }
-                CtrlIconBtn(Icons.Default.Settings) { showSettings = !showSettings; onInteract() }
-                if (hasSubTracks)
-                    CtrlIconBtn(
-                        icon = if (subtitlesEnabled) Icons.Default.Subtitles else Icons.Default.SubtitlesOff,
-                        tint = if (subtitlesEnabled) PlayerRed else Color.White.copy(0.55f)
-                    ) { onShowTrackPanel(); onInteract() }
-                if (episodeIndex < totalEpisodes - 1)
-                    CtrlIconBtn(Icons.Default.SkipNext) { onNextEpisode(); onInteract() }
+                Icon(Icons.Filled.Warning, null, tint = ColorError, modifier = Modifier.size(24.dp))
+                Spacer(Modifier.height(K.s3))
+                Text("BŁĄD ODTWARZANIA", style = T.label, color = Color.White)
+                Spacer(Modifier.height(K.s2))
+                Text(
+                    text      = error,
+                    style     = T.body,
+                    color     = Color.White.copy(alpha = 0.65f),
+                    textAlign = TextAlign.Center,
+                    maxLines  = 3,
+                    overflow  = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(K.s5))
+                KButton("Ponów", filled = false, onClick = onRetry)
             }
         }
 
-        // Settings panel — drawn last so it renders above everything
-        if (showSettings) {
+        // Znacznik podwójnego dotknięcia.
+        if (seekBadge != 0) {
             Box(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.78f))
-                    .clickable(interactionSource = remember { MutableInteractionSource() },
-                        indication = null) { showSettings = false }
+                    .align(if (seekBadgeSide < 0) Alignment.CenterStart else Alignment.CenterEnd)
+                    .padding(horizontal = 40.dp)
+                    .background(Color.Black.copy(alpha = 0.68f))
+                    .padding(horizontal = K.s4, vertical = K.s3)
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .align(Alignment.BottomCenter)
-                        .clickable(interactionSource = remember { MutableInteractionSource() },
-                            indication = null) {}
-                        .padding(horizontal = 48.dp)
-                        .padding(bottom = 40.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(40.dp)
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Prędkość", color = Color.White, fontWeight = FontWeight.Bold,
-                                fontSize = 15.sp, modifier = Modifier.padding(bottom = 10.dp))
-                            Column(modifier = Modifier.heightIn(max = 220.dp).verticalScroll(rememberScrollState())) {
-                                listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f).forEach { s ->
-                                    NetflixTrackItem(
-                                        label    = if (s == 1f) "1×" else "${s}×",
-                                        selected = playbackSpeed == s
-                                    ) { onSpeedChange(s) }
-                                }
-                            }
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Auto-skip", color = Color.White, fontWeight = FontWeight.Bold,
-                                fontSize = 15.sp, modifier = Modifier.padding(bottom = 10.dp))
-                            Column(modifier = Modifier.heightIn(max = 220.dp).verticalScroll(rememberScrollState())) {
-                                listOf("prologue" to "Prologue", "intro" to "Intro", "opening" to "Opening (OP)", "outro" to "Outro", "ending" to "Ending (ED)", "credits" to "Credits", "epilogue" to "Epilogue").forEach { (key, label) ->
-                                    NetflixTrackItem(
-                                        label    = label,
-                                        selected = key in autoSkip
-                                    ) { onToggleAutoSkip(key) }
-                                }
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(20.dp))
-                    OutlinedButton(
-                        onClick = { showSettings = false },
-                        border  = BorderStroke(1.dp, Color.White.copy(alpha = 0.45f)),
-                        colors  = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
-                        shape   = RoundedCornerShape(8.dp)
-                    ) {
-                        Text("Zamknij", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                    }
-                }
+                Text(
+                    text  = (if (seekBadge > 0) "+" else "") + "$seekBadge S",
+                    style = T.numBig,
+                    color = ColorAccent
+                )
             }
         }
     }
 }
 
-// ── Netflix Audio + Subtitles two-column panel ────────────────────────────────
+/**
+ * Trzy pionowe pasy. Środek reaguje na pojedyncze dotknięcie NATYCHMIAST (nie
+ * czeka na drugie), więc pokazanie sterowania nie ma opóźnienia. Boki obsługują
+ * podwójne dotknięcie (±10 s) i pionowy przeciąg (jasność / głośność).
+ */
+@Composable
+private fun GestureZones(
+    onToggleControls: () -> Unit,
+    onSeekLeft: () -> Unit,
+    onSeekRight: () -> Unit
+) {
+    Row(Modifier.fillMaxSize()) {
+        SideZone(weight = 1f, onDoubleTap = onSeekLeft,  onTap = onToggleControls)
+        Box(
+            Modifier
+                .weight(0.8f)
+                .fillMaxHeight()
+                .pointerInput(Unit) { detectTapGestures(onTap = { onToggleControls() }) }
+        )
+        SideZone(weight = 1f, onDoubleTap = onSeekRight, onTap = onToggleControls)
+    }
+}
 
 @Composable
-private fun NetflixTrackPanel(
-    audioTracks: List<TrackOption>,
-    subtitleTracks: List<TrackOption>,
-    subsEnabled: Boolean,
-    onSelectAudio: (TrackOption) -> Unit,
-    onSelectSub: (TrackOption?) -> Unit,
-    onDismiss: () -> Unit
+private fun RowScope.SideZone(
+    weight: Float,
+    onDoubleTap: () -> Unit,
+    onTap: () -> Unit
 ) {
-    // Pending selections — initialized to current state when panel opens
-    var pendingAudio   by remember { mutableStateOf(audioTracks.firstOrNull { it.isSelected }) }
-    var pendingSubOff  by remember { mutableStateOf(!subsEnabled) }
-    var pendingSub     by remember { mutableStateOf(if (subsEnabled) subtitleTracks.firstOrNull { it.isSelected } else null) }
+    Box(
+        Modifier
+            .weight(weight)
+            .fillMaxHeight()
+            .pointerInput(Unit) {
+                detectTapGestures(onTap = { onTap() }, onDoubleTap = { onDoubleTap() })
+            }
+    )
+}
 
+// ── Pominięcie intro / outro ──────────────────────────────────────────────────
+
+@Composable
+private fun SkipOverlay(
+    pos: PlayerPosition,
+    cooldown: Boolean,
+    uiVisible: Boolean,
+    modifier: Modifier = Modifier,
+    onSkip: (Double) -> Unit
+) {
+    val seg     = pos.activeSegment
+    val visible = seg != null && !cooldown && uiVisible
+
+    // Ostatni segment trzymany osobno, żeby przycisk miał co wygaszać po tym, jak
+    // znacznik minął. Zostaje w kompozycji przez cały segment — dzięki temu
+    // schowanie i pokazanie sterowania płynnie go wygasza i przywraca, zamiast
+    // wstawiać go skokiem od nowa.
+    var shown by remember { mutableStateOf<Pair<String, EpisodeSegment>?>(null) }
+    LaunchedEffect(seg) {
+        if (seg != null) shown = seg
+        else { delay((SKIP_HOLD_MS + SKIP_FADE_MS).toLong()); shown = null }
+    }
+
+    // Pojawia się szybko (ma być od razu do kliknięcia), znika z opóźnieniem.
+    val alpha by animateFloatAsState(
+        targetValue   = if (visible) 1f else 0f,
+        animationSpec = if (visible) tween(K.ENTER, easing = K.EaseOut)
+                        else tween(SKIP_FADE_MS, delayMillis = SKIP_HOLD_MS, easing = LinearEasing),
+        label         = "skipFade"
+    )
+    val current = shown ?: return
+
+    val label = SegLabels.toMap()[current.first] ?: current.first
+    Box(
+        modifier = modifier
+            .graphicsLayer { this.alpha = alpha }
+            .background(ColorAccent)
+            // Klikalny dopóki widać go na tyle, by w niego celować.
+            .kClickable(enabled = alpha > 0.15f, pressAlpha = 0.15f) { onSkip(current.second.end) }
+            .padding(horizontal = K.s5, vertical = K.s3)
+    ) {
+        Text("POMIŃ ${label.uppercase()}", style = T.button, color = ColorOnAccent)
+    }
+}
+
+// ── Sterowanie: poziom ────────────────────────────────────────────────────────
+
+
+// Sterowanie leży wprost na obrazie — bez przyciemnionych belek. Czytelność
+// zapewnia miękki cień pod tekstem, który na jasnych kadrach robi kontrast,
+// a na ciemnych jest niewidoczny.
+private val VideoTextShadow = Shadow(Color.Black.copy(alpha = 0.85f), Offset(0f, 1f), 10f)
+
+private fun TextStyle.onVideo(): TextStyle = copy(shadow = VideoTextShadow)
+
+@Composable
+private fun BoxScope.LandscapeControls(
+    data: ControlsData,
+    actions: ControlsActions,
+    pos: PlayerPosition
+) {
+    val sideInset = maxOf(displayCutoutInset(), K.s5)
+
+    // Górna belka — bez tła, prosto na obrazie.
+    Row(
+        modifier = Modifier
+            .align(Alignment.TopCenter)
+            .fillMaxWidth()
+            .padding(horizontal = sideInset, vertical = K.s2),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        KIconButton(Icons.AutoMirrored.Filled.ArrowBack, "Wstecz", tint = Color.White, onClick = actions.onBack)
+        Spacer(Modifier.width(K.s2))
+        Column(Modifier.weight(1f)) {
+            Text(
+                text     = data.seriesName.uppercase(),
+                style    = T.label.onVideo(),
+                color    = Color.White.copy(alpha = 0.65f),
+                maxLines = 1, overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(2.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("%02d".format(data.episodeIndex + 1), style = T.num.onVideo(), color = ColorAccent)
+                Spacer(Modifier.width(K.s2))
+                Text(
+                    text     = data.episodeTitle,
+                    style    = T.titleSmall.onVideo(),
+                    color    = Color.White,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        KIconButton(Icons.Outlined.ScreenRotation, "Obróć", tint = Color.White, onClick = actions.onRotate)
+        if (data.hasTracks) {
+            KIconButton(
+                icon               = Icons.Outlined.ClosedCaption,
+                contentDescription = "Ścieżki",
+                tint               = if (data.subsOn) ColorAccent else Color.White,
+                onClick            = { actions.onPanel(PlayerPanelKind.TRACKS) }
+            )
+        }
+        KIconButton(Icons.Outlined.Tune, "Odtwarzanie", tint = Color.White) {
+            actions.onPanel(PlayerPanelKind.SETTINGS)
+        }
+        KIconButton(Icons.Outlined.FormatListNumbered, "Wybierz odcinek", tint = Color.White) {
+            actions.onPanel(PlayerPanelKind.EPISODES)
+        }
+        // „Następny odcinek" przy samej krawędzi — najczęstsza akcja w playerze.
+        if (data.episodeIndex < data.totalEpisodes - 1) {
+            KIconButton(Icons.Filled.SkipNext, "Następny odcinek", tint = Color.White,
+                onClick = actions.onNextEpisode)
+        }
+    }
+
+    // Transport na środku.
+    Row(
+        modifier              = Modifier.align(Alignment.Center),
+        verticalAlignment     = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(56.dp)
+    ) {
+        TransportButton(Icons.Filled.Replay10, "Cofnij 10 s", 34.dp, actions.onBack10)
+        TransportButton(
+            icon    = if (data.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+            desc    = if (data.isPlaying) "Pauza" else "Odtwórz",
+            size    = 54.dp,
+            onClick = actions.onPlayPause
+        )
+        TransportButton(Icons.Filled.Forward10, "Do przodu 10 s", 34.dp, actions.onFwd10)
+    }
+
+    // Dolny blok — sam pomiar czasu. Przyciski odcinków przeniosły się do górnej
+    // belki, więc tu zostaje czas i oś, a oś leży na samej krawędzi ekranu.
+    Column(
+        modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .fillMaxWidth()
+            .padding(horizontal = sideInset)
+            .navigationBarsPadding()
+            .padding(bottom = K.s1)
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(formatMs(pos.positionMs), style = T.num.onVideo(), color = Color.White)
+            Spacer(Modifier.width(K.s2))
+            Text("/", style = T.num.onVideo(), color = Color.White.copy(alpha = 0.35f))
+            Spacer(Modifier.width(K.s2))
+            Text(formatMs(pos.durationMs), style = T.num.onVideo(), color = Color.White.copy(alpha = 0.55f))
+
+            Spacer(Modifier.weight(1f))
+
+            if (data.speed != 1f) {
+                Text("${data.speed}×", style = T.num.onVideo(), color = ColorAccent)
+            }
+        }
+
+        Timeline(
+            progress   = pos.slider,
+            dragging   = pos.dragging,
+            durationMs = pos.durationMs,
+            segments   = data.segments,
+            onSeek     = { v -> actions.onSeek(v); actions.onInteract() },
+            onSeekDone = actions.onSeekDone,
+            modifier   = Modifier.fillMaxWidth()
+        )
+    }
+}
+
+// ── Sterowanie: pion ──────────────────────────────────────────────────────────
+
+/**
+ * Układ pionowy jest osobnym projektem, nie ściśniętym poziomem: kadr siedzi pod
+ * paskiem stanu, a wszystko, czego dotyka kciuk — oś czasu, transport, lista
+ * odcinków — leży w dolnej połowie ekranu i nie znika po 3 sekundach.
+ */
+@Composable
+private fun PortraitPanel(
+    modifier: Modifier,
+    data: ControlsData,
+    actions: ControlsActions,
+    pos: PlayerPosition,
+    episodeFiles: List<String>,
+    onPickEpisode: (Int) -> Unit
+) {
+    val listState = rememberLazyListState()
+    LaunchedEffect(data.episodeIndex, episodeFiles.size) {
+        if (episodeFiles.isNotEmpty()) {
+            runCatching {
+                listState.scrollToItem((data.episodeIndex - 1).coerceIn(0, episodeFiles.lastIndex))
+            }
+        }
+    }
+
+    Column(modifier.fillMaxWidth().background(ColorBackground)) {
+        Hairline(color = ColorHairlineStrong)
+
+        Column(Modifier.padding(horizontal = K.gutter).padding(top = K.s4)) {
+            Text(
+                text     = data.seriesName.uppercase(),
+                style    = T.label,
+                color    = ColorTextMuted,
+                maxLines = 1, overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(K.s2))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("%02d".format(data.episodeIndex + 1), style = T.numBig, color = ColorAccent)
+                Spacer(Modifier.width(K.s3))
+                Text(
+                    text     = data.episodeTitle,
+                    style    = T.title,
+                    color    = ColorTextPrimary,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        Spacer(Modifier.height(K.s4))
+
+        Column(Modifier.padding(horizontal = K.gutter)) {
+            Timeline(
+                progress   = pos.slider,
+                dragging   = pos.dragging,
+                durationMs = pos.durationMs,
+                segments   = data.segments,
+                onSeek     = { v -> actions.onSeek(v); actions.onInteract() },
+                onSeekDone = actions.onSeekDone,
+                modifier   = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(K.s1))
+            Row(Modifier.fillMaxWidth()) {
+                Text(formatMs(pos.positionMs), style = T.num, color = ColorTextPrimary)
+                Spacer(Modifier.weight(1f))
+                Text(formatMs(pos.durationMs), style = T.num, color = ColorTextMuted)
+            }
+        }
+
+        Spacer(Modifier.height(K.s4))
+
+        // Transport — duże cele w zasięgu kciuka.
+        Row(
+            modifier              = Modifier.fillMaxWidth().padding(horizontal = K.gutter),
+            verticalAlignment     = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            KIconButton(
+                icon               = Icons.Filled.SkipPrevious,
+                contentDescription = "Poprzedni odcinek",
+                tint               = if (data.episodeIndex > 0) ColorTextPrimary
+                                     else ColorTextMuted.copy(alpha = 0.35f),
+                enabled            = data.episodeIndex > 0,
+                onClick            = actions.onPrevEpisode
+            )
+            TransportButton(Icons.Filled.Replay10, "Cofnij 10 s", 28.dp, actions.onBack10)
+            Box(
+                modifier = Modifier
+                    .size(64.dp)
+                    .background(ColorAccent)
+                    .kClickable(pressAlpha = 0.14f, onClick = actions.onPlayPause),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector        = if (data.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                    contentDescription = if (data.isPlaying) "Pauza" else "Odtwórz",
+                    tint               = ColorOnAccent,
+                    modifier           = Modifier.size(30.dp)
+                )
+            }
+            TransportButton(Icons.Filled.Forward10, "Do przodu 10 s", 28.dp, actions.onFwd10)
+            KIconButton(
+                icon               = Icons.Filled.SkipNext,
+                contentDescription = "Następny odcinek",
+                tint               = if (data.episodeIndex < data.totalEpisodes - 1) ColorTextPrimary
+                                     else ColorTextMuted.copy(alpha = 0.35f),
+                enabled            = data.episodeIndex < data.totalEpisodes - 1,
+                onClick            = actions.onNextEpisode
+            )
+        }
+
+        Spacer(Modifier.height(K.s4))
+
+        Row(
+            modifier              = Modifier.fillMaxWidth().padding(horizontal = K.gutter),
+            horizontalArrangement = Arrangement.spacedBy(K.s2)
+        ) {
+            KChip("Ścieżki", selected = false, modifier = Modifier.weight(1f)) {
+                actions.onPanel(PlayerPanelKind.TRACKS)
+            }
+            KChip(
+                label    = if (data.speed == 1f) "Prędkość" else "${data.speed}×",
+                selected = data.speed != 1f,
+                modifier = Modifier.weight(1f)
+            ) { actions.onPanel(PlayerPanelKind.SETTINGS) }
+        }
+
+        Spacer(Modifier.height(K.s5))
+        SectionLabel("Odcinki", trailing = "${data.totalEpisodes}",
+            modifier = Modifier.padding(horizontal = K.gutter))
+        Spacer(Modifier.height(K.s2))
+        Hairline()
+
+        // Lista odcinków wprost pod sterowaniem — zmiana odcinka bez wychodzenia.
+        LazyColumn(state = listState, modifier = Modifier.fillMaxWidth().weight(1f)) {
+            itemsIndexed(episodeFiles, key = { i, _ -> i }) { i, file ->
+                PlayerEpisodeRow(
+                    index     = i,
+                    name      = prettyEpisodeName(file, data.seriesName, i),
+                    isCurrent = i == data.episodeIndex,
+                    onClick   = { onPickEpisode(i) }
+                )
+            }
+        }
+        Spacer(Modifier.height(systemNavInset()))
+    }
+}
+
+// ── Wspólne elementy ──────────────────────────────────────────────────────────
+
+@Composable
+private fun TransportButton(icon: ImageVector, desc: String, size: Dp, onClick: () -> Unit) {
     Box(
         modifier = Modifier
+            .size(if (size > 40.dp) 76.dp else 56.dp)
+            .kClickable(pressAlpha = 0.10f, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(icon, desc, tint = Color.White, modifier = Modifier.size(size))
+    }
+}
+
+/**
+ * Oś czasu: włosek, wypełnienie akcentem, pionowa kreska zamiast kropki (kursor
+ * kadru), a nad linią kolorowe bloki segmentów intro / outro / napisów.
+ */
+@Composable
+private fun Timeline(
+    progress: Float,
+    dragging: Boolean,
+    durationMs: Long,
+    segments: EpisodeSegments,
+    onSeek: (Float) -> Unit,
+    onSeekDone: (Float) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val accent = ColorAccent
+    Box(
+        modifier = modifier
+            .height(28.dp)
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    onSeek((down.position.x / size.width.toFloat()).coerceIn(0f, 1f))
+                    var last = down.position.x
+                    horizontalDrag(down.id) { change ->
+                        change.consume()
+                        last = change.position.x
+                        onSeek((last / size.width.toFloat()).coerceIn(0f, 1f))
+                    }
+                    onSeekDone((last / size.width.toFloat()).coerceIn(0f, 1f))
+                }
+            }
+    ) {
+        Canvas(Modifier.fillMaxSize()) {
+            val cy     = size.height / 2f
+            val trackH = if (dragging) 4.dp.toPx() else 2.dp.toPx()
+            val w      = size.width
+            val px     = (w * progress.coerceIn(0f, 1f))
+
+            drawRect(
+                color   = Color.White.copy(alpha = 0.22f),
+                topLeft = Offset(0f, cy - trackH / 2f),
+                size    = Size(w, trackH)
+            )
+            // Segmenty (intro / outro / napisy) — bloczki nad linią.
+            if (durationMs > 0L) {
+                val durF = durationMs.toFloat()
+                fun drawSeg(seg: EpisodeSegment?, color: Color) {
+                    if (seg == null) return
+                    val x0 = (w * (seg.start.toFloat() * 1000f / durF)).coerceIn(0f, w)
+                    val x1 = (w * (seg.end.toFloat() * 1000f / durF)).coerceIn(0f, w)
+                    if (x1 > x0) drawRect(
+                        color   = color.copy(alpha = 0.9f),
+                        topLeft = Offset(x0, cy - trackH / 2f - 5.dp.toPx()),
+                        size    = Size(x1 - x0, 3.dp.toPx())
+                    )
+                }
+                drawSeg(segments.prologue, SegColors.getValue("prologue"))
+                drawSeg(segments.intro,    SegColors.getValue("intro"))
+                drawSeg(segments.opening,  SegColors.getValue("opening"))
+                drawSeg(segments.outro,    SegColors.getValue("outro"))
+                drawSeg(segments.ending,   SegColors.getValue("ending"))
+                drawSeg(segments.credits,  SegColors.getValue("credits"))
+                drawSeg(segments.epilogue, SegColors.getValue("epilogue"))
+            }
+            if (px > 0f) {
+                drawRect(
+                    color   = accent,
+                    topLeft = Offset(0f, cy - trackH / 2f),
+                    size    = Size(px, trackH)
+                )
+            }
+            // Kursor — pionowa kreska, nie kropka.
+            val cw = 2.dp.toPx()
+            val ch = if (dragging) 20.dp.toPx() else 14.dp.toPx()
+            drawRect(
+                color   = Color.White,
+                topLeft = Offset((px - cw / 2f).coerceIn(0f, (w - cw).coerceAtLeast(0f)), cy - ch / 2f),
+                size    = Size(cw, ch)
+            )
+        }
+    }
+}
+
+// ── Panel (ścieżki / ustawienia / odcinki) ────────────────────────────────────
+
+@Composable
+private fun PlayerPanel(
+    landscape: Boolean,
+    label: String,
+    onDismiss: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Box(
+        Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.78f))
+            .background(Color.Black.copy(alpha = 0.68f))
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication        = null,
@@ -975,219 +1455,145 @@ private fun NetflixTrackPanel(
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .align(Alignment.BottomCenter)
-                .clickable(interactionSource = remember { MutableInteractionSource() },
-                    indication = null) {}
-                .padding(horizontal = 48.dp)
-                .padding(bottom = 40.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+                .align(if (landscape) Alignment.CenterEnd else Alignment.BottomCenter)
+                .then(
+                    if (landscape) Modifier.fillMaxHeight().width(340.dp)
+                    else Modifier.fillMaxWidth().heightIn(max = 440.dp)
+                )
+                .background(ColorSurface)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication        = null
+                ) {}
         ) {
-            Row(
-                modifier              = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(40.dp)
-            ) {
-                // Audio column
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Audio", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp,
-                        modifier = Modifier.padding(bottom = 10.dp))
-                    Column(modifier = Modifier.heightIn(max = 220.dp).verticalScroll(rememberScrollState())) {
-                        audioTracks.forEach { opt ->
-                            NetflixTrackItem(opt.label, pendingAudio == opt) { pendingAudio = opt }
-                        }
-                    }
-                }
-                // Subtitles column
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Subtitles", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp,
-                        modifier = Modifier.padding(bottom = 10.dp))
-                    Column(modifier = Modifier.heightIn(max = 220.dp).verticalScroll(rememberScrollState())) {
-                        NetflixTrackItem("Off", pendingSubOff) { pendingSubOff = true; pendingSub = null }
-                        subtitleTracks.forEach { opt ->
-                            NetflixTrackItem(opt.label, !pendingSubOff && pendingSub == opt) {
-                                pendingSubOff = false; pendingSub = opt
-                            }
-                        }
-                    }
-                }
-            }
-            Spacer(Modifier.height(20.dp))
-            OutlinedButton(
-                onClick = {
-                    pendingAudio?.let { onSelectAudio(it) }
-                    if (pendingSubOff) onSelectSub(null) else pendingSub?.let { onSelectSub(it) }
-                    onDismiss()
-                },
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.45f)),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
-                shape = RoundedCornerShape(8.dp)
-            ) {
-                Text("Apply", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-            }
+            Box(Modifier.fillMaxWidth().height(2.dp).background(ColorAccent))
+            Spacer(Modifier.height(K.s4))
+            SectionLabel(label, modifier = Modifier.padding(horizontal = K.gutter))
+            Spacer(Modifier.height(K.s3))
+            Column(
+                Modifier
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = K.s6)
+            ) { content() }
+            Spacer(Modifier.height(systemNavInset()))
         }
     }
 }
 
 @Composable
-private fun NetflixTrackItem(label: String, selected: Boolean, onClick: () -> Unit) {
+private fun PanelLabel(text: String) {
+    Text(
+        text.uppercase(),
+        style    = T.meta,
+        color    = ColorTextMuted,
+        modifier = Modifier.padding(horizontal = K.gutter, vertical = K.s2)
+    )
+}
+
+@Composable
+private fun PanelOption(label: String, selected: Boolean, onClick: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 2.dp)
-            .clip(RoundedCornerShape(4.dp))
-            .background(if (selected) Color.White else Color.Transparent)
-            .clickable(interactionSource = remember { MutableInteractionSource() },
-                indication = null, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 9.dp),
+            .height(K.touch)
+            .kClickable(onClick = onClick)
+            .padding(horizontal = K.gutter),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        if (selected) {
-            Icon(Icons.Default.Check, null, tint = Color.Black, modifier = Modifier.size(14.dp))
-            Spacer(Modifier.width(6.dp))
-        } else {
-            Spacer(Modifier.width(20.dp))
+        Box(Modifier.size(14.dp), contentAlignment = Alignment.Center) {
+            if (selected) Icon(Icons.Filled.Check, null, tint = ColorAccent, modifier = Modifier.size(13.dp))
         }
+        Spacer(Modifier.width(K.s3))
         Text(
             text     = label,
-            color    = if (selected) Color.Black else Color.White.copy(0.85f),
-            fontSize = 14.sp,
+            style    = T.titleSmall,
+            color    = if (selected) ColorTextPrimary else ColorTextMuted,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
     }
 }
 
-// ── Custom progress bar (line + dot) ──────────────────────────────────────────
-
 @Composable
-private fun VideoProgressBar(
-    progress: Float,
-    durationMs: Long,
-    segments: EpisodeSegments,
-    onSeek: (Float) -> Unit,
-    onSeekDone: (Float) -> Unit,
-    modifier: Modifier = Modifier
+private fun EpisodePicker(
+    files: List<String>,
+    series: String,
+    current: Int,
+    onPick: (Int) -> Unit
 ) {
-    var dragProgress by remember { mutableStateOf<Float?>(null) }
-    val display = dragProgress ?: progress
-
-    Box(
-        modifier = modifier
-            .height(24.dp)
-            .pointerInput(Unit) {
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    down.consume()
-                    val startP = (down.position.x / size.width.toFloat()).coerceIn(0f, 1f)
-                    dragProgress = startP
-                    onSeek(startP)
-                    horizontalDrag(down.id) { change ->
-                        change.consume()
-                        val p = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
-                        dragProgress = p
-                        onSeek(p)
-                    }
-                    dragProgress?.let { onSeekDone(it) }
-                    dragProgress = null
-                }
-            }
-    ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val cy     = size.height / 2f
-            val trackH = 3.dp.toPx()
-            val dotR   = if (dragProgress != null) 8.dp.toPx() else 6.dp.toPx()
-            val w      = size.width
-            val px     = (w * display).coerceIn(0f, w)
-
-            drawRoundRect(
-                color        = Color.White.copy(alpha = 0.30f),
-                topLeft      = Offset(0f, cy - trackH / 2f),
-                size         = Size(w, trackH),
-                cornerRadius = CornerRadius(trackH / 2f)
-            )
-            // Segment markers (intro/outro/credits)
-            if (durationMs > 0L) {
-                val durF = durationMs.toFloat()
-                fun drawSeg(seg: EpisodeSegment?, color: Color) {
-                    if (seg == null) return
-                    val x0 = (w * (seg.start.toFloat() * 1000f / durF)).coerceIn(0f, w)
-                    val x1 = (w * (seg.end.toFloat()   * 1000f / durF)).coerceIn(0f, w)
-                    if (x1 > x0) drawRoundRect(
-                        color        = color,
-                        topLeft      = Offset(x0, cy - trackH / 2f),
-                        size         = Size(x1 - x0, trackH),
-                        cornerRadius = CornerRadius(trackH / 2f)
-                    )
-                }
-                drawSeg(segments.prologue, Color(0xFFf87171))
-                drawSeg(segments.intro,    Color(0xFFfbbf24))
-                drawSeg(segments.opening,  Color(0xFF38bdf8))
-                drawSeg(segments.outro,    Color(0xFF818cf8))
-                drawSeg(segments.ending,   Color(0xFFf472b6))
-                drawSeg(segments.credits,  Color(0xFF34d399))
-                drawSeg(segments.epilogue, Color(0xFFfb923c))
-            }
-            if (px > 0f) {
-                drawRoundRect(
-                    color        = PlayerRed,
-                    topLeft      = Offset(0f, cy - trackH / 2f),
-                    size         = Size(px, trackH),
-                    cornerRadius = CornerRadius(trackH / 2f)
-                )
-            }
-            drawCircle(
-                color  = Color.White,
-                radius = dotR,
-                center = Offset(px.coerceIn(dotR, w - dotR), cy)
+    val listState = rememberLazyListState()
+    LaunchedEffect(current, files.size) {
+        if (files.isNotEmpty()) {
+            runCatching { listState.scrollToItem((current - 2).coerceIn(0, files.lastIndex)) }
+        }
+    }
+    LazyColumn(state = listState, modifier = Modifier.fillMaxWidth().heightIn(max = 380.dp)) {
+        itemsIndexed(files, key = { i, _ -> i }) { i, file ->
+            PlayerEpisodeRow(
+                index     = i,
+                name      = prettyEpisodeName(file, series, i),
+                isCurrent = i == current,
+                onClick   = { onPick(i) }
             )
         }
     }
 }
 
-// ── Small icon button ─────────────────────────────────────────────────────────
-
 @Composable
-private fun CtrlIconBtn(
-    icon: ImageVector,
-    tint: Color = Color.White.copy(alpha = 0.82f),
-    onClick: () -> Unit
-) {
-    Box(
-        modifier = Modifier
-            .size(36.dp)
-            .clip(RoundedCornerShape(7.dp))
-            .clickable(interactionSource = remember { MutableInteractionSource() },
-                indication = null, onClick = onClick),
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(icon, null, tint = tint, modifier = Modifier.size(22.dp))
-    }
-}
-
-// ── Skip segment button ───────────────────────────────────────────────────────
-
-@Composable
-private fun SkipSegmentButton(modifier: Modifier = Modifier, onClick: () -> Unit) {
+private fun PlayerEpisodeRow(index: Int, name: String, isCurrent: Boolean, onClick: () -> Unit) {
     Row(
-        modifier = modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(Color.White)
-            .clickable(interactionSource = remember { MutableInteractionSource() },
-                indication = null, onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalAlignment     = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(K.rowDense)
+            .background(if (isCurrent) ColorElevated else Color.Transparent)
+            .kClickable(onClick = onClick),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Icon(Icons.Default.SkipNext, null, tint = Color.Black, modifier = Modifier.size(16.dp))
-        Text("Skip", color = Color.Black, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Box(
+            Modifier
+                .width(2.dp)
+                .fillMaxHeight()
+                .background(if (isCurrent) ColorAccent else Color.Transparent)
+        )
+        Spacer(Modifier.width(K.gutter - 2.dp))
+        Text(
+            text     = "%02d".format(index + 1),
+            style    = T.num,
+            color    = if (isCurrent) ColorAccent else ColorTextMuted,
+            modifier = Modifier.width(28.dp)
+        )
+        Spacer(Modifier.width(K.s2))
+        Text(
+            text     = name,
+            style    = T.titleSmall,
+            color    = if (isCurrent) ColorTextPrimary else ColorTextMuted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        Spacer(Modifier.width(K.s3))
     }
 }
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
+// ── Pomocnicze ────────────────────────────────────────────────────────────────
 
 private fun formatMs(ms: Long): String {
     if (ms <= 0L) return "0:00"
     val s = ms / 1000
     val h = s / 3600; val m = (s % 3600) / 60; val sec = s % 60
     return if (h > 0) "%d:%02d:%02d".format(h, m, sec) else "%d:%02d".format(m, sec)
+}
+
+/** Wcięcie wycięcia ekranu (notch / wyspa) — w poziomie leży z boku. */
+@Composable
+private fun displayCutoutInset(): Dp {
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val cutout  = androidx.compose.foundation.layout.WindowInsets.displayCutout
+    return with(density) {
+        maxOf(
+            cutout.getLeft(density, androidx.compose.ui.unit.LayoutDirection.Ltr),
+            cutout.getRight(density, androidx.compose.ui.unit.LayoutDirection.Ltr)
+        ).toDp()
+    }
 }

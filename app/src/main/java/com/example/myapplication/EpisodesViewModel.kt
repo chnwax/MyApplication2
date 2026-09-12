@@ -201,7 +201,6 @@ class EpisodesViewModel @Inject constructor(
             val downloaded = downloadService.isDownloaded(seriesName, filename)
             val parts      = filename.split("/")
             val seasonName = if (parts.size > 1) parts.dropLast(1).joinToString("/") else ""
-            val episodeFile = parts.last()
             // Preserve any in-flight download state across list rebuilds; otherwise a
             // rebuild (e.g. when a *different* episode finishes) would wipe active rows
             // back to Idle even though their worker is still running.
@@ -210,7 +209,7 @@ class EpisodesViewModel @Inject constructor(
             EpisodeUiState(
                 index         = index,
                 filename      = filename,
-                displayName   = cleanEpisodeName(episodeFile),
+                displayName   = prettyEpisodeName(filename, seriesName, index),
                 seasonName    = seasonName,
                 progress      = ep,
                 downloadState = if (downloaded) DownloadState.Idle else existing ?: DownloadState.Idle,
@@ -226,16 +225,6 @@ class EpisodesViewModel @Inject constructor(
         _episodesScreenState.update { it.copy(episodes = applyVisibilityFilter(bySeason)) }
     }
 
-    private fun cleanEpisodeName(filename: String): String {
-        var name = filename.substringBeforeLast(".")
-        name = name.replace(Regex("^\\d{3}_"), "")
-        name = name.replace(Regex("\\[[^\\]]*\\]"), "")
-        name = name.replace(Regex("\\([0-9A-Fa-f]{8}\\)"), "")
-        name = name.replace(Regex("\\([^)]*\\)"), "")
-        name = name.replace('_', ' ')
-        name = name.replace(Regex("\\s+"), " ").trim()
-        return name.ifBlank { filename.substringBeforeLast(".") }
-    }
 
     // Start a fresh download OR resume a paused one. The worker resumes from the
     // kept .part via HTTP Range, so a resume continues instead of restarting.

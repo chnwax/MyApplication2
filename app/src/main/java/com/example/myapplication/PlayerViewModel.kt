@@ -31,6 +31,10 @@ class PlayerViewModel @Inject constructor(
     val authHeader: StateFlow<String?> = settingsStore.authHeader
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
+    // Lista plików odcinków bieżącej serii — zasila wybór odcinka w playerze.
+    private val _episodeList = MutableStateFlow<List<String>>(emptyList())
+    val episodeList: StateFlow<List<String>> = _episodeList.asStateFlow()
+
     private val _segments = MutableStateFlow(EpisodeSegments())
     val segments: StateFlow<EpisodeSegments> = _segments.asStateFlow()
 
@@ -126,6 +130,7 @@ class PlayerViewModel @Inject constructor(
 
     private suspend fun ensureEpisodesFor(seriesName: String): List<String> {
         if (_playerState.value.seriesName == seriesName && episodeFiles.isNotEmpty()) {
+            _episodeList.value = episodeFiles
             return episodeFiles
         }
         // Offline: use the cached full layout so episodeIndex matches the list screen and
@@ -134,6 +139,7 @@ class PlayerViewModel @Inject constructor(
         if (settingsStore.offlineNow) {
             val files = offlineEpisodeFiles(seriesName)
             episodeFiles = files
+            _episodeList.value = files
             return files
         }
         val url     = settingsStore.serverUrl.first()
@@ -143,10 +149,12 @@ class PlayerViewModel @Inject constructor(
             seasonsCache.put(seriesName, seasons)   // keep the offline layout warm
             val files = seasons.toEpisodeFiles()
             episodeFiles = files
+            _episodeList.value = files
             files
         } catch (e: Exception) {
             val files = offlineEpisodeFiles(seriesName)
             if (files.isNotEmpty()) episodeFiles = files
+            _episodeList.value = files
             files
         }
     }

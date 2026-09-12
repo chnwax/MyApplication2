@@ -76,6 +76,8 @@ fun SecretScreen(
     val sheetState       = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     LaunchedEffect(Unit) { viewModel.loadSeries() }
+    // Wstecz w widoku plików wraca do listy serii, a nie od razu do ustawień.
+    BackHandler(enabled = selectedSeries != null) { viewModel.clearSelection() }
 
     // ── Video player fullscreen overlay ──────────────────────────────────────
     playingVideoUrl?.let { url ->
@@ -102,7 +104,7 @@ fun SecretScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment     = Alignment.CenterVertically
                     ) {
-                        Text("X", color = ColorAccent, fontSize = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+                        Text("X", style = T.display, color = ColorAccent)
                         IconButton(onClick = { viewModel.loadSeries() }) {
                             Icon(Icons.Filled.Refresh, contentDescription = "Odśwież", tint = ColorTextMuted, modifier = Modifier.size(20.dp))
                         }
@@ -295,52 +297,43 @@ private fun SecretVideoPlayer(
 // ── Row composables ───────────────────────────────────────────────────────────
 
 @Composable
-private fun SecretSeriesRow(series: AnimeSeriesInfo, onClick: () -> Unit) {
-    Row(
-        modifier              = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick)
-            .background(ColorSurface)
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalAlignment     = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Icon(Icons.Filled.Folder, contentDescription = null, tint = ColorAccent, modifier = Modifier.size(20.dp))
-        Text(series.name, color = ColorTextPrimary, fontSize = 14.sp, modifier = Modifier.weight(1f))
-    }
-}
+private fun SecretSeriesRow(series: AnimeSeriesInfo, onClick: () -> Unit) =
+    SecretRow(Icons.Filled.Folder, series.name, onClick)
 
 @Composable
-private fun SecretVideoRow(filename: String, onClick: () -> Unit) {
-    Row(
-        modifier              = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick)
-            .background(ColorSurface)
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalAlignment     = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = ColorAccent, modifier = Modifier.size(20.dp))
-        Text(filename, color = ColorTextPrimary, fontSize = 14.sp, modifier = Modifier.weight(1f))
-    }
-}
+private fun SecretVideoRow(filename: String, onClick: () -> Unit) =
+    SecretRow(Icons.Filled.PlayArrow, filename, onClick)
 
 @Composable
-private fun SecretFileRow(filename: String, onClick: () -> Unit) {
-    Row(
-        modifier              = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick)
-            .background(ColorSurface)
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalAlignment     = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Icon(Icons.Filled.Description, contentDescription = null, tint = ColorAccent, modifier = Modifier.size(20.dp))
-        Text(filename, color = ColorTextPrimary, fontSize = 14.sp, modifier = Modifier.weight(1f))
+private fun SecretFileRow(filename: String, onClick: () -> Unit) =
+    SecretRow(Icons.Filled.Description, filename, onClick)
+
+/** Wiersz w języku KADR: włosek pod spodem, ikona akcentu, tytuł, bez karty. */
+@Composable
+private fun SecretRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    onClick: () -> Unit
+) {
+    Column {
+        Row(
+            modifier          = Modifier
+                .fillMaxWidth()
+                .height(K.rowDense)
+                .kClickable(onClick = onClick),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(icon, contentDescription = null, tint = ColorAccent, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(K.s3))
+            Text(
+                text     = label,
+                style    = T.titleSmall,
+                color    = ColorTextPrimary,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+        }
+        Hairline()
     }
 }

@@ -46,6 +46,7 @@ class SettingsStore(private val context: Context) {
         private val KEY_OFFLINE_MODE    = booleanPreferencesKey("offline_mode")
         private val KEY_BANNER_HERO     = stringPreferencesKey("banner_source_hero")
         private val KEY_BANNER_CONTINUE = stringPreferencesKey("banner_source_continue")
+        private val KEY_DESIGN_KADR     = booleanPreferencesKey("design_kadr_applied")
         const val DEFAULT_URL           = BuildConfig.DEFAULT_SERVER_URL
         const val HOME_SUBNET           = "192.168.0"
     }
@@ -192,7 +193,21 @@ class SettingsStore(private val context: Context) {
     // ── Theme ─────────────────────────────────────────────────────────────────
 
     val themeId: Flow<String> = context.dataStore.data
-        .map { prefs -> prefs[KEY_THEME] ?: "GALERIA" }
+        .map { prefs -> prefs[KEY_THEME] ?: "KADR" }
+
+    /**
+     * Jednorazowa migracja na design KADR: przy pierwszym uruchomieniu nowej
+     * wersji przestawia zapisany motyw na "KADR". Później użytkownik może wybrać
+     * dowolny inny — flaga pilnuje, żeby wybór nie był nadpisywany.
+     */
+    suspend fun applyKadrDesignOnce() {
+        context.dataStore.edit { prefs ->
+            if (prefs[KEY_DESIGN_KADR] != true) {
+                prefs[KEY_DESIGN_KADR] = true
+                prefs[KEY_THEME] = "KADR"
+            }
+        }
+    }
 
     // ── Źródła bannerów ───────────────────────────────────────────────────────
 

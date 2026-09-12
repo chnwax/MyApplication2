@@ -41,6 +41,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import com.example.myapplication.BannerSource
 import com.example.myapplication.BuildConfig
 import com.example.myapplication.SettingsViewModel
@@ -55,9 +63,6 @@ import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.ui.graphics.vector.ImageVector
-import com.example.myapplication.ui.components.GalleryChip
-import com.example.myapplication.ui.components.GalleryHeaderRule
-import com.example.myapplication.ui.components.GallerySectionTitle
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -123,17 +128,28 @@ fun SettingsScreen(
                 .fillMaxSize()
                 .padding(padding)
                 .verticalScroll(scrollState)
-                .padding(horizontal = 14.dp)
+                .padding(horizontal = K.gutter)
         ) {
-            // ── Nagłówek: serifowe "Ustawienia" + czerwona linia ──────────────
-            Column(
-                modifier            = Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+            // ── Nagłówek ──────────────────────────────────────────────────────
+            Spacer(Modifier.height(K.s2))
+            Row(
+                modifier          = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                GallerySectionTitle("Ustawienia", fontSize = 26)
-                GalleryHeaderRule()
+                KIconButton(
+                    icon               = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "Wstecz",
+                    modifier           = Modifier.offset(x = (-12).dp),
+                    onClick            = onBack
+                )
             }
+            Spacer(Modifier.height(K.s2))
+            Column {
+                Text("SYSTEM", style = T.label, color = ColorAccent)
+                Spacer(Modifier.height(K.s2))
+                Text("Ustawienia", style = T.display, color = ColorTextPrimary)
+            }
+            Spacer(Modifier.height(K.s5))
 
             // ── Status połączenia ─────────────────────────────────────────────
             GalleryCard {
@@ -583,52 +599,80 @@ private fun formatBytes(bytes: Long): String = when {
     else                         -> "$bytes B"
 }
 
-// ── Klocki stylu "Galeria" ────────────────────────────────────────────────────
+// ── Klocki KADR dla ustawień ──────────────────────────────────────────────────
+//
+//  Ustawienia to arkusz techniczny: grupy oddzielone etykietami MONO i włoskami,
+//  bez kart, bez zaokrągleń. Wiersz = tytuł + wartość, nic więcej.
 
+/** Grupa ustawień — bez tła, tylko włosek u góry i u dołu. */
 @Composable
 private fun GalleryCard(content: @Composable ColumnScope.() -> Unit) {
-    val shape = RoundedCornerShape(20.dp)
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(ColorSurface),
-        content = content
-    )
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Hairline()
+        Column(content = content)
+        Hairline()
+    }
 }
 
-/** Serifowy tytuł sekcji ustawień — echo nagłówków "Biblioteka"/"Kontynuuj". */
+/** Nagłówek grupy — etykieta MONO z włoskiem ciągnącym się do prawej krawędzi. */
 @Composable
 private fun GalleryGroupTitle(text: String, icon: ImageVector? = null) {
     Row(
-        modifier              = Modifier.padding(top = 26.dp, bottom = 10.dp, start = 4.dp),
-        verticalAlignment     = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        modifier          = Modifier.fillMaxWidth().padding(top = K.section, bottom = K.s3),
+        verticalAlignment = Alignment.CenterVertically
     ) {
         if (icon != null) {
-            Icon(icon, contentDescription = null, tint = ColorAccent, modifier = Modifier.size(17.dp))
+            Icon(icon, contentDescription = null, tint = ColorAccent, modifier = Modifier.size(14.dp))
+            Spacer(Modifier.width(K.s2))
         }
+        SectionLabel(text)
+    }
+}
+
+/** Żeton akcji / wyboru — cienka ramka albo pełny akcent, zawsze prostokątny. */
+@Composable
+private fun GalleryChip(
+    label: String,
+    modifier: Modifier = Modifier,
+    filled: Boolean = false,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = modifier
+            .height(K.touch)
+            .background(if (filled) ColorAccent else Color.Transparent)
+            .then(
+                if (filled) Modifier
+                else Modifier.border(1.dp, ColorHairlineStrong, RoundedCornerShape(K.rImage))
+            )
+            .kClickable(onClick = onClick)
+            .padding(horizontal = K.s3),
+        verticalAlignment     = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center
+    ) {
         Text(
-            text       = text,
-            color      = ColorTextPrimary,
-            fontFamily = SerifDisplay,
-            fontWeight = FontWeight.Medium,
-            fontSize   = 19.sp
+            text     = label.uppercase(),
+            style    = T.meta,
+            color    = if (filled) ColorOnAccent else ColorTextPrimary,
+            maxLines = 1
         )
     }
 }
 
-/** Wybór źródła grafik — chipy w stylu "Odtwórz"/"Odcinki". */
+/** Wybór źródła grafik — żetony w dwóch kolumnach + podpowiedź pod spodem. */
 @Composable
 private fun GallerySourcePicker(
     selected: BannerSource,
     onSelect: (BannerSource) -> Unit
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(
+        modifier            = Modifier.padding(vertical = K.s3),
+        verticalArrangement = Arrangement.spacedBy(K.s2)
+    ) {
         BannerSource.values().toList().chunked(2).forEach { row ->
             Row(
                 modifier              = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(K.s2)
             ) {
                 row.forEach { source ->
                     GalleryChip(
@@ -640,22 +684,18 @@ private fun GallerySourcePicker(
                 if (row.size == 1) Spacer(Modifier.weight(1f))
             }
         }
-        Text(
-            text     = selected.hint,
-            color    = ColorTextMuted,
-            fontSize = 11.sp
-        )
+        Text(selected.hint, style = T.meta, color = ColorTextMuted)
     }
 }
 
 @Composable
 private fun GalleryFieldLabel(text: String) {
-    Text(text = text, color = ColorTextMuted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+    Text(text.uppercase(), style = T.meta, color = ColorTextMuted)
 }
 
 @Composable
 private fun GalleryDivider() {
-    HorizontalDivider(color = ColorBorder.copy(alpha = 0.45f), thickness = 1.dp)
+    Hairline()
 }
 
 @Composable
@@ -667,31 +707,40 @@ private fun GalleryRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(16.dp),
+            .heightIn(min = K.touch)
+            .then(if (onClick != null) Modifier.kClickable(onClick = onClick) else Modifier)
+            .padding(vertical = K.s3),
         verticalAlignment     = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Text(title, color = ColorTextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+        Text(title, style = T.titleSmall, color = ColorTextPrimary)
         Row(
             verticalAlignment     = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+            horizontalArrangement = Arrangement.spacedBy(K.s1)
         ) {
             if (value != null) {
-                Text(text = value, color = ColorTextMuted, fontSize = 12.sp, maxLines = 1)
+                Text(
+                    text     = value,
+                    style    = T.meta,
+                    color    = ColorTextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 190.dp)
+                )
             }
             if (onClick != null) {
                 Icon(
                     Icons.AutoMirrored.Filled.KeyboardArrowRight,
                     contentDescription = null,
                     tint     = ColorTextMuted,
-                    modifier = Modifier.size(18.dp)
+                    modifier = Modifier.size(16.dp)
                 )
             }
         }
     }
 }
 
+/** Pole tekstowe = linia, nie ramka. Podkreślenie zapala się na akcent przy edycji. */
 @Composable
 private fun GalleryTextField(
     value: String,
@@ -702,69 +751,80 @@ private fun GalleryTextField(
     imeAction: ImeAction = ImeAction.Done,
     onDone: () -> Unit = {}
 ) {
-    OutlinedTextField(
-        value         = value,
-        onValueChange = onValueChange,
-        modifier      = modifier.height(52.dp),
-        placeholder   = { Text(placeholder, color = ColorTextMuted.copy(alpha = 0.45f), fontSize = 13.sp) },
-        singleLine    = true,
-        textStyle     = TextStyle(fontSize = 13.sp, color = ColorTextPrimary),
-        visualTransformation = if (isPassword) PasswordVisualTransformation() else VisualTransformation.None,
-        keyboardOptions = KeyboardOptions(
-            keyboardType = if (isPassword) KeyboardType.Password else KeyboardType.Uri,
-            imeAction    = imeAction
-        ),
-        keyboardActions = KeyboardActions(onDone = { onDone() }),
-        colors = OutlinedTextFieldDefaults.colors(
-            focusedTextColor        = ColorTextPrimary, unfocusedTextColor   = ColorTextPrimary,
-            focusedBorderColor      = ColorAccent,      unfocusedBorderColor = ColorBorder.copy(alpha = 0.5f),
-            cursorColor             = ColorAccent,
-            focusedContainerColor   = ColorSurface2,
-            unfocusedContainerColor = ColorSurface2
-        ),
-        shape = RoundedCornerShape(13.dp)
-    )
+    var focused by remember { mutableStateOf(false) }
+    Column(modifier) {
+        Box(
+            modifier         = Modifier
+                .fillMaxWidth()
+                .height(K.touch)
+                .background(ColorSurface)
+                .padding(horizontal = K.s3),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            if (value.isEmpty()) {
+                Text(placeholder, style = T.titleSmall, color = ColorTextMuted.copy(alpha = 0.55f))
+            }
+            BasicTextField(
+                value                = value,
+                onValueChange        = onValueChange,
+                singleLine           = true,
+                textStyle            = T.titleSmall.copy(color = ColorTextPrimary),
+                cursorBrush          = SolidColor(ColorAccent),
+                visualTransformation = if (isPassword) PasswordVisualTransformation() else VisualTransformation.None,
+                keyboardOptions      = KeyboardOptions(
+                    keyboardType = if (isPassword) KeyboardType.Password else KeyboardType.Uri,
+                    imeAction    = imeAction
+                ),
+                keyboardActions = KeyboardActions(onDone = { onDone() }),
+                modifier        = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { focused = it.isFocused }
+            )
+        }
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(if (focused) ColorAccent else ColorHairlineStrong)
+        )
+    }
 }
 
-/** Kwadratowy przycisk zapisu — czerwony jak chip "Odtwórz", zielony po zapisaniu. */
+/** Zapis — kwadrat z akcentem, zielony znacznik po udanym zapisie. */
 @Composable
 private fun GallerySaveButton(saved: Boolean, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(13.dp)
     Box(
         modifier = Modifier
-            .size(52.dp)
-            .clip(shape)
-            .background(if (saved) ColorGoodGreen.copy(alpha = 0.16f) else ColorAccent)
-            .border(1.dp, if (saved) ColorGoodGreen.copy(alpha = 0.4f) else Color.Transparent, shape)
-            .clickable(onClick = onClick),
+            .size(K.touch)
+            .background(if (saved) ColorGoodGreen.copy(alpha = 0.18f) else ColorAccent)
+            .kClickable(onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
         Icon(
             Icons.Default.Check,
             contentDescription = "Zapisz",
             tint     = if (saved) ColorGoodGreen else ColorOnAccent,
-            modifier = Modifier.size(20.dp)
+            modifier = Modifier.size(18.dp)
         )
     }
 }
 
 @Composable
 private fun GalleryTestButton(testResult: TestResult?, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(13.dp)
     Box(
         modifier = Modifier
-            .height(52.dp)
-            .clip(shape)
-            .background(Color(0xFF262428))
-            .border(1.dp, Color.White.copy(alpha = 0.10f), shape)
-            .clickable(enabled = testResult !is TestResult.Testing, onClick = onClick)
-            .padding(horizontal = 13.dp),
+            .height(K.touch)
+            .border(1.dp, ColorHairlineStrong, RoundedCornerShape(K.rImage))
+            .kClickable(enabled = testResult !is TestResult.Testing, onClick = onClick)
+            .padding(horizontal = K.s4),
         contentAlignment = Alignment.Center
     ) {
         if (testResult is TestResult.Testing) {
-            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = ColorAccent)
+            CircularProgressIndicator(
+                modifier = Modifier.size(14.dp), strokeWidth = 1.5.dp, color = ColorAccent
+            )
         } else {
-            Text("Test", color = ColorTextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Text("TEST", style = T.meta, color = ColorTextPrimary)
         }
     }
 }
@@ -774,18 +834,16 @@ private fun GalleryResultBanner(message: String, color: Color) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .background(color.copy(alpha = 0.10f))
-            .border(1.dp, color.copy(alpha = 0.30f), RoundedCornerShape(10.dp))
-            .padding(horizontal = 12.dp, vertical = 9.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(vertical = K.s2),
+        horizontalArrangement = Arrangement.spacedBy(K.s2),
         verticalAlignment     = Alignment.CenterVertically
     ) {
-        Box(Modifier.size(6.dp).clip(CircleShape).background(color))
-        Text(message, color = color, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        Box(Modifier.size(6.dp).background(color))
+        Text(message, style = T.meta, color = color)
     }
 }
 
+/** Podgląd motywu — trzy pola koloru i nazwa. Bez zaokrągleń, bez kropek. */
 @Composable
 private fun GalleryThemeCard(
     theme: AppTheme,
@@ -794,48 +852,34 @@ private fun GalleryThemeCard(
     modifier: Modifier = Modifier
 ) {
     val preview = theme.colors()
-    val shape   = RoundedCornerShape(16.dp)
-    Box(
+    Column(
         modifier = modifier
-            .clip(shape)
-            .background(if (isSelected) ColorAccentSoft else ColorSurface)
-            .border(
-                width = 1.dp,
-                color = if (isSelected) ColorAccent.copy(alpha = 0.6f) else Color.Transparent,
-                shape = shape
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 14.dp)
+            .background(if (isSelected) ColorSurface else Color.Transparent)
+            .border(1.dp, if (isSelected) ColorAccent else ColorHairline, RoundedCornerShape(K.rImage))
+            .kClickable(onClick = onClick)
+            .padding(K.s3)
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                listOf(preview.background, preview.surface2, preview.accent).forEach { color ->
-                    Box(
-                        modifier = Modifier.size(20.dp).clip(CircleShape).background(color)
-                            .border(0.5.dp, Color.White.copy(alpha = 0.15f), CircleShape)
-                    )
-                }
+        Row(Modifier.fillMaxWidth().height(22.dp)) {
+            listOf(preview.background, preview.surface2, preview.accent).forEach { c ->
+                Box(Modifier.weight(1f).fillMaxHeight().background(c))
             }
-            Row(
-                verticalAlignment     = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier              = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text       = theme.label,
-                    color      = ColorTextPrimary,
-                    fontFamily = SerifDisplay,
-                    fontSize   = 15.sp,
-                    fontWeight = FontWeight.Medium
+        }
+        Spacer(Modifier.height(K.s3))
+        Row(
+            verticalAlignment     = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier              = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                text  = theme.label.uppercase(),
+                style = T.meta,
+                color = if (isSelected) ColorTextPrimary else ColorTextMuted
+            )
+            if (isSelected) {
+                Icon(
+                    Icons.Default.Check, contentDescription = null,
+                    tint = ColorAccent, modifier = Modifier.size(13.dp)
                 )
-                if (isSelected) {
-                    Icon(
-                        Icons.Default.Check,
-                        contentDescription = null,
-                        tint     = ColorAccent,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
             }
         }
     }

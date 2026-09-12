@@ -56,6 +56,7 @@ class ProgressRepository @Inject constructor(
     private val firestoreService: FirestoreService,
     private val cacheStore: ProgressCacheStore,
     private val settingsStore: SettingsStore,
+    private val watchHistory: WatchHistoryStore,
     @AppScope private val appScope: CoroutineScope
 ) {
     private val _progress = MutableStateFlow(AppProgress())
@@ -145,6 +146,7 @@ class ProgressRepository @Inject constructor(
         _progress.value.series[seriesName]?.episodes?.get(epIndex.toString()) ?: EpisodeProgress()
 
     fun updateMeta(seriesName: String, epIndex: Int) {
+        watchHistory.record(seriesName, epIndex)
         _progress.update { current ->
             val sp = current.series[seriesName] ?: SeriesProgress()
             current.copy(
@@ -156,6 +158,8 @@ class ProgressRepository @Inject constructor(
 
     fun commitProgress(seriesName: String, epIndex: Int, time: Double, duration: Double, watched: Boolean) {
         if (seriesName.isEmpty() || epIndex < 0) return
+        // Dziennik „kiedy oglądane" (lokalny) — sam dławi zapisy do 1/30 s.
+        watchHistory.record(seriesName, epIndex)
         _progress.update { current ->
             val sp       = current.series[seriesName] ?: SeriesProgress()
             val ep       = sp.episodes[epIndex.toString()] ?: EpisodeProgress()
