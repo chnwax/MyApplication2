@@ -47,6 +47,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
@@ -110,6 +111,10 @@ fun SeriesDetailScreen(
     val screenH = LocalConfiguration.current.screenHeightDp
     val artH    = (screenH * 0.38f).dp.coerceIn(240.dp, 340.dp)
 
+    // O tyle kadr zostaje w tyle za listą. W dp, nie w pikselach — inaczej ten
+    // sam dystans znaczyłby co innego na każdej gęstości ekranu.
+    val heroShift = 30.dp
+
     // Nagłówek zwija się: obraz odjeżdża wolniej niż lista i gaśnie.
     val collapse by remember {
         derivedStateOf {
@@ -148,7 +153,10 @@ fun SeriesDetailScreen(
         ) {
             // ── Kadr + tytuł ──────────────────────────────────────────────────
             item(key = "hero") {
-                Box(Modifier.fillMaxWidth().height(artH)) {
+                // Kadr jedzie na parallaksie, a Box domyślnie nie tnie dzieci —
+                // bez tego obraz wylewa się pod spód, poza zasięg gradientu, i
+                // pod nim widać goły, jasny pas urwany ostrą krechą.
+                Box(Modifier.fillMaxWidth().height(artH).clipToBounds()) {
                     Art(
                         path               = banner ?: posterPath,
                         contentDescription = seriesName,
@@ -158,13 +166,16 @@ fun SeriesDetailScreen(
                         modifier           = Modifier
                             .fillMaxSize()
                             .graphicsLayer {
-                                translationY = collapse * 90f
+                                translationY = heroShift.toPx() * collapse
                                 alpha        = 1f - collapse * 0.75f
                             }
                             .kClickable(onClick = { infoSheet = true })
                     )
                     InkWash(height = statusBarInset() + 72.dp, alignment = Alignment.TopCenter, strength = 0.8f)
-                    InkWash(height = artH * 0.7f, strength = 1f)
+                    // Kadr zjeżdża w dół, więc cień skraca się o tyle samo — górna
+                    // krawędź trzyma się obrazu, dolna zostaje przy dole kadru,
+                    // żeby przejście w tło listy nie pękło ostrą krechą.
+                    InkWash(height = artH * 0.7f - heroShift * collapse, strength = 1f)
 
                     Column(
                         modifier = Modifier
@@ -201,12 +212,6 @@ fun SeriesDetailScreen(
                             color    = ColorTextPrimary,
                             maxLines = 3,
                             overflow = TextOverflow.Ellipsis
-                        )
-                        Spacer(Modifier.height(K.s3))
-                        Text(
-                            "DOTKNIJ KADRU, ABY ZOBACZYĆ OPIS",
-                            style = T.meta,
-                            color = ColorTextMuted.copy(alpha = 0.7f)
                         )
                     }
                 }
