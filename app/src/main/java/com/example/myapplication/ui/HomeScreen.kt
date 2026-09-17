@@ -31,6 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
@@ -320,6 +321,15 @@ private fun ResumeBlock(
     val artH    = (screenH * 0.50f).dp.coerceIn(300.dp, 460.dp)
     val statusH = statusBarInset()
 
+    // Gest kadrowania żyje w pointerInput(Unit), więc jego ciało nigdy się nie
+    // restartuje i zamraża wartości z pierwszej kompozycji. Każde zdarzenie
+    // liczyłoby wtedy od tego samego punktu wyjścia, a drag to delta jednej
+    // klatki — kadr drgałby wokół startu zamiast jechać za palcem. Te uchwyty
+    // czyta się dopiero w chwili wywołania, więc zawsze dają bieżący stan.
+    val liveOffsetX by rememberUpdatedState(offsetX)
+    val liveOffsetY by rememberUpdatedState(offsetY)
+    val liveAdjust  by rememberUpdatedState(onAdjust)
+
     Column(Modifier.fillMaxWidth()) {
         Box(Modifier.fillMaxWidth().height(artH)) {
             Art(
@@ -334,9 +344,9 @@ private fun ResumeBlock(
                         if (adjustMode) Modifier.pointerInput(Unit) {
                             detectDragGestures { change, drag ->
                                 change.consume()
-                                onAdjust(
-                                    (offsetX - drag.x / size.width).coerceIn(0f, 1f),
-                                    (offsetY - drag.y / size.height).coerceIn(0f, 1f)
+                                liveAdjust(
+                                    (liveOffsetX - drag.x / size.width).coerceIn(0f, 1f),
+                                    (liveOffsetY - drag.y / size.height).coerceIn(0f, 1f)
                                 )
                             }
                         } else Modifier.kClickable(
