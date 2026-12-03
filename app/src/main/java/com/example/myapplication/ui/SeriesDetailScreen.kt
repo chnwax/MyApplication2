@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -53,8 +54,11 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.myapplication.DownloadState
@@ -86,8 +90,10 @@ fun SeriesDetailScreen(
     val localThumbs    by viewModel.localThumbs.collectAsStateWithLifecycle()
     val posterPath     by viewModel.posterPath.collectAsStateWithLifecycle()
     val banner         by viewModel.banner.collectAsStateWithLifecycle()
+    val info           by viewModel.malInfo.collectAsStateWithLifecycle()
+    val malMatching    by viewModel.malMatching.collectAsStateWithLifecycle()
+    val bookmarked     by viewModel.bookmarked.collectAsStateWithLifecycle()
 
-    var bookmarked  by remember(seriesName) { mutableStateOf(viewModel.isBookmarked(seriesName)) }
     var infoSheet   by remember { mutableStateOf(false) }
     var moreSheet   by remember { mutableStateOf(false) }
     var seasonSheet by remember { mutableStateOf(false) }
@@ -97,8 +103,11 @@ fun SeriesDetailScreen(
     val scope     = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
-    val info = remember(seriesName, bookmarked) {
-        if (bookmarked) viewModel.getBookmarkInfo(seriesName) else null
+    val uriHandler = LocalUriHandler.current
+
+    fun openLinkSheet() {
+        viewModel.searchJikanForSeries(seriesName)
+        linkSheet = true
     }
 
     val sp        = progress.series[seriesName]
@@ -109,7 +118,7 @@ fun SeriesDetailScreen(
     LaunchedEffect(seriesName) { viewModel.loadEpisodes(seriesName) }
 
     val screenH = LocalConfiguration.current.screenHeightDp
-    val artH    = (screenH * 0.38f).dp.coerceIn(240.dp, 340.dp)
+    val artH    = (screenH * 0.48f).dp.coerceIn(300.dp, 430.dp)
 
     // O tyle kadr zostaje w tyle za listą. W dp, nie w pikselach — inaczej ten
     // sam dystans znaczyłby co innego na każdej gęstości ekranu.
@@ -146,6 +155,9 @@ fun SeriesDetailScreen(
     }
 
     Box(Modifier.fillMaxSize().background(ColorBackground)) {
+        // Barwa banera rozlewa się pod listę odcinków.
+        AmbientGlow(path = banner ?: posterPath)
+
         LazyColumn(
             state          = listState,
             modifier       = Modifier.fillMaxSize(),
@@ -169,50 +181,72 @@ fun SeriesDetailScreen(
                                 translationY = heroShift.toPx() * collapse
                                 alpha        = 1f - collapse * 0.75f
                             }
+                            .fadeOutBottom(from = 0.4f)
                             .kClickable(onClick = { infoSheet = true })
                     )
                     InkWash(height = statusBarInset() + 72.dp, alignment = Alignment.TopCenter, strength = 0.8f)
                     // Kadr zjeżdża w dół, więc cień skraca się o tyle samo — górna
                     // krawędź trzyma się obrazu, dolna zostaje przy dole kadru,
                     // żeby przejście w tło listy nie pękło ostrą krechą.
-                    InkWash(height = artH * 0.7f - heroShift * collapse, strength = 1f)
+                    // Obraz sam gaśnie w przezroczystość (pod spodem jest poświata),
+                    // a cień pod tytułem przy krawędzi schodzi do zera — bez kreski
+                    // między kadrem a listą.
+                    TextScrim(height = artH * 0.7f - heroShift * collapse)
 
-                    Column(
+                    // Plakat jak okładka płyty położona na banerze, obok niego
+                    // metadane i tytuł. Slot tytułu ma stałą wysokość — długa nazwa
+                    // zmniejsza krój, zamiast rozpychać nagłówek.
+                    Row(
                         modifier = Modifier
                             .align(Alignment.BottomStart)
                             .fillMaxWidth()
                             .padding(horizontal = K.gutter)
-                            .graphicsLayer { alpha = 1f - collapse }
+                            .graphicsLayer { alpha = 1f - collapse },
+                        verticalAlignment = Alignment.Bottom
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                "${state.episodes.size.coerceAtLeast(0)} ODC",
-                                style = T.label, color = ColorAccent
-                            )
-                            info?.score?.let {
-                                Spacer(Modifier.width(K.s2)); Text("·", style = T.label, color = ColorTextMuted)
-                                Spacer(Modifier.width(K.s2))
-                                Text("%.2f".format(it), style = T.label, color = ColorStarGold)
-                            }
-                            info?.year?.let {
-                                Spacer(Modifier.width(K.s2)); Text("·", style = T.label, color = ColorTextMuted)
-                                Spacer(Modifier.width(K.s2))
-                                Text("$it", style = T.label, color = ColorTextMuted)
-                            }
-                            info?.status?.let {
-                                Spacer(Modifier.width(K.s2)); Text("·", style = T.label, color = ColorTextMuted)
-                                Spacer(Modifier.width(K.s2))
-                                Text(it.uppercase(), style = T.label, color = ColorTextMuted, maxLines = 1)
-                            }
-                        }
-                        Spacer(Modifier.height(K.s3))
-                        Text(
-                            text     = seriesName,
-                            style    = if (seriesName.length > 28) T.displaySmall else T.display,
-                            color    = ColorTextPrimary,
-                            maxLines = 3,
-                            overflow = TextOverflow.Ellipsis
+                        Art(
+                            path               = posterPath ?: banner,
+                            contentDescription = null,
+                            modifier           = Modifier
+                                .width(98.dp)
+                                .aspectRatio(2f / 3f)
+                                .kClickable(onClick = { infoSheet = true })
                         )
+                        Spacer(Modifier.width(K.s4))
+                        Column(Modifier.weight(1f)) {
+                            val meta = buildList {
+                                add("${state.episodes.size.coerceAtLeast(0)} ODC" to ColorAccent)
+                                info?.score?.let { add("%.2f".format(it) to ColorStarGold) }
+                                info?.year?.let { add("$it" to ColorTextMuted) }
+                                info?.status?.let { add(it.uppercase() to ColorTextMuted) }
+                            }
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(K.s2),
+                                verticalArrangement   = Arrangement.spacedBy(2.dp)
+                            ) {
+                                // Kropka jedzie razem ze swoją pozycją — przy zawinięciu
+                                // nie zostaje sama na końcu linii.
+                                meta.forEachIndexed { i, (text, color) ->
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        if (i > 0) {
+                                            Text("·", style = T.label, color = ColorTextMuted)
+                                            Spacer(Modifier.width(K.s2))
+                                        }
+                                        Text(text, style = T.label, color = color, maxLines = 1)
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(K.s3))
+                            AutoFitText(
+                                text     = seriesName,
+                                style    = T.display.copy(
+                                    fontSize = 34.sp, lineHeight = 36.sp, letterSpacing = (-1.4).sp,
+                                    shadow = TitleShadow
+                                ),
+                                color    = ColorTextPrimary,
+                                maxLines = 3
+                            )
+                        }
                     }
                 }
             }
@@ -344,37 +378,55 @@ fun SeriesDetailScreen(
         }
 
         // ── Górna chroma: wstecz / zakładka / więcej ───────────────────────────
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = statusBarInset() + K.s1, start = K.s2, end = K.s2),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            KIconButton(Icons.AutoMirrored.Filled.ArrowBack, "Wstecz", onClick = onBack)
-            Spacer(Modifier.weight(1f))
-            // Tytuł pojawia się dopiero, gdy nagłówek się zwinie.
-            if (collapse > 0.6f) {
-                Text(
-                    text     = seriesName,
-                    style    = T.label,
-                    color    = ColorTextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(6f, fill = false).padding(horizontal = K.s2)
+        // Box, nie Row: każdy element ma swoją kotwicę. W Row tytuł z wagą
+        // „fill = false" nie oddawał niewykorzystanego miejsca i ikony z prawej
+        // podjeżdżały do niego, zamiast stać przy krawędzi.
+        val barShade = ((collapse - 0.4f) / 0.6f).coerceIn(0f, 1f)
+        Column(Modifier.fillMaxWidth()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    // Po zwinięciu nagłówka pasek dostaje tło — tytuł nie może
+                    // leżeć na przewijanej liście odcinków.
+                    .background(ColorBackground.copy(alpha = 0.96f * barShade))
+                    .padding(top = statusBarInset() + K.s1, start = K.s2, end = K.s2, bottom = K.s1)
+            ) {
+                KIconButton(
+                    Icons.AutoMirrored.Filled.ArrowBack, "Wstecz",
+                    modifier = Modifier.align(Alignment.CenterStart),
+                    onClick  = onBack
                 )
-                Spacer(Modifier.weight(1f))
-            }
-            KIconButton(
-                icon               = if (bookmarked) Icons.Filled.Bookmark else Icons.Filled.BookmarkBorder,
-                contentDescription = if (bookmarked) "Usuń z listy" else "Dodaj do listy",
-                tint               = if (bookmarked) ColorAccent else ColorTextPrimary,
-                onClick            = {
-                    haptics.tick()
-                    if (bookmarked) { viewModel.removeBookmark(seriesName); bookmarked = false }
-                    else { viewModel.searchJikanForSeries(seriesName); linkSheet = true }
+                // Tytuł pojawia się dopiero, gdy nagłówek się zwinie — wyśrodkowany
+                // względem całego ekranu; poziomy margines rezerwuje miejsce na
+                // dwie ikony po prawej (i tyle samo po lewej, żeby środek był środkiem).
+                if (collapse > 0.6f) {
+                    Text(
+                        text      = seriesName,
+                        style     = T.label,
+                        color     = ColorTextPrimary,
+                        maxLines  = 1,
+                        overflow  = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
+                        modifier  = Modifier
+                            .align(Alignment.Center)
+                            .fillMaxWidth()
+                            .padding(horizontal = K.touch * 2 + K.s2)
+                    )
                 }
-            )
-            KIconButton(Icons.Filled.MoreHoriz, "Więcej", onClick = { moreSheet = true })
+                Row(
+                    modifier          = Modifier.align(Alignment.CenterEnd),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    KIconButton(
+                        icon               = if (bookmarked) Icons.Filled.Bookmark else Icons.Filled.BookmarkBorder,
+                        contentDescription = if (bookmarked) "Usuń z listy" else "Dodaj do listy",
+                        tint               = if (bookmarked) ColorAccent else ColorTextPrimary,
+                        onClick            = { haptics.tick(); viewModel.toggleBookmark(seriesName) }
+                    )
+                    KIconButton(Icons.Filled.MoreHoriz, "Więcej", onClick = { moreSheet = true })
+                }
+            }
+            if (barShade > 0.99f) Hairline()
         }
 
         // ── Przyklejona akcja główna ──────────────────────────────────────────
@@ -410,19 +462,22 @@ fun SeriesDetailScreen(
                     .padding(horizontal = K.gutter)
                     .padding(bottom = K.s10)
             ) {
-                val synopsis = info?.synopsis?.takeIf { it.isNotBlank() }
-                if (synopsis != null) {
-                    Text(synopsis, style = T.body, color = ColorTextMuted)
-                } else {
-                    Text(
-                        "Brak opisu. Powiąż serię z MyAnimeList, żeby pobrać dane.",
-                        style = T.body, color = ColorTextMuted
-                    )
-                    Spacer(Modifier.height(K.s4))
-                    KButton("Powiąż z MAL", filled = false) {
-                        infoSheet = false
-                        viewModel.searchJikanForSeries(seriesName)
-                        linkSheet = true
+                val linked   = info
+                val synopsis = linked?.synopsis?.takeIf { it.isNotBlank() }
+                when {
+                    synopsis != null -> Text(synopsis, style = T.body, color = ColorTextMuted)
+                    linked != null   -> Text("MyAnimeList nie ma opisu tej serii.", style = T.body, color = ColorTextMuted)
+                    malMatching      -> Text("SZUKAM W MYANIMELIST…", style = T.meta, color = ColorAccent)
+                    else -> {
+                        Text(
+                            "Nie udało się samo powiązać serii z MyAnimeList. Wybierz ją ręcznie.",
+                            style = T.body, color = ColorTextMuted
+                        )
+                        Spacer(Modifier.height(K.s4))
+                        KButton("Powiąż z MAL", filled = false) {
+                            infoSheet = false
+                            openLinkSheet()
+                        }
                     }
                 }
                 val genres = info?.genres.orEmpty()
@@ -435,6 +490,38 @@ fun SeriesDetailScreen(
                         verticalArrangement   = Arrangement.spacedBy(K.s2)
                     ) {
                         genres.forEach { g -> KChip(g, selected = false) {} }
+                    }
+                }
+                if (linked != null) {
+                    Spacer(Modifier.height(K.s6))
+                    SectionLabel(
+                        "MyAnimeList",
+                        trailing = if (viewModel.isManualMalLink(seriesName)) "Ręcznie" else "Automatycznie"
+                    )
+                    Spacer(Modifier.height(K.s3))
+                    Text(
+                        linked.titleEnglish ?: linked.title,
+                        style = T.titleSmall, color = ColorTextPrimary,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        buildList {
+                            add("#${linked.malId}")
+                            linked.episodes?.let { add("$it ODC") }
+                            linked.year?.let { add("$it") }
+                        }.joinToString("  ·  "),
+                        style = T.meta, color = ColorTextMuted
+                    )
+                    Spacer(Modifier.height(K.s4))
+                    Row(horizontalArrangement = Arrangement.spacedBy(K.s2)) {
+                        KButton("Otwórz w MAL", filled = false) {
+                            uriHandler.openUri("https://myanimelist.net/anime/${linked.malId}")
+                        }
+                        KButton("Zmień", filled = false) {
+                            infoSheet = false
+                            openLinkSheet()
+                        }
                     }
                 }
             }
@@ -459,17 +546,16 @@ fun SeriesDetailScreen(
                             .forEach { ep -> viewModel.downloadEpisode(seriesName, ep); delay(200) }
                     }
                 }
-                SheetOption(label = "Powiąż z MyAnimeList", selected = false) {
+                SheetOption(
+                    label    = if (info != null) "Zmień powiązanie z MAL" else "Powiąż z MyAnimeList",
+                    selected = false
+                ) {
                     moreSheet = false
-                    viewModel.searchJikanForSeries(seriesName)
-                    linkSheet = true
+                    openLinkSheet()
                 }
-                if (bookmarked) {
-                    SheetOption(label = "Usuń z listy", selected = false) {
-                        moreSheet = false
-                        viewModel.removeBookmark(seriesName)
-                        bookmarked = false
-                    }
+                SheetOption(label = if (bookmarked) "Usuń z listy" else "Dodaj do listy", selected = false) {
+                    moreSheet = false
+                    viewModel.toggleBookmark(seriesName)
                 }
             }
         }
@@ -494,22 +580,17 @@ fun SeriesDetailScreen(
     // ── Arkusz: powiązanie z MAL ──────────────────────────────────────────────
     if (linkSheet) {
         MalLinkSheet(
-            seriesName = seriesName,
             linkState  = jikanLinkState,
             onSearch   = { viewModel.searchJikanForSeries(it) },
+            initialQuery = seriesName,
             onSelect   = { picked ->
-                viewModel.linkAndBookmark(seriesName, picked)
-                bookmarked = true
+                viewModel.linkManually(seriesName, picked)
                 linkSheet = false
                 viewModel.resetJikanLinkState()
             },
             onPlain    = {
-                // Zakładka bez danych z MAL — sama seria trafia na listę.
-                viewModel.linkAndBookmark(
-                    seriesName,
-                    JikanAnimeInfo(0, seriesName, null, null, null, emptyList(), null, null, null)
-                )
-                bookmarked = true
+                // Seria bez MAL — automat też jej już nie wiąże.
+                viewModel.unlinkMal(seriesName)
                 linkSheet = false
                 viewModel.resetJikanLinkState()
             },
@@ -522,14 +603,14 @@ fun SeriesDetailScreen(
 
 @Composable
 private fun MalLinkSheet(
-    seriesName: String,
+    initialQuery: String,
     linkState: JikanLinkState,
     onSearch: (String) -> Unit,
     onSelect: (JikanAnimeInfo) -> Unit,
     onPlain: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    var query by remember { mutableStateOf(seriesName) }
+    var query by remember { mutableStateOf(initialQuery) }
 
     KSheet(onDismiss = onDismiss, label = "MyAnimeList") {
         Column(Modifier.heightIn(max = 560.dp).padding(bottom = K.s8)) {
@@ -576,7 +657,7 @@ private fun MalLinkSheet(
                     )
                     Spacer(Modifier.height(K.s4))
                     KButton(
-                        "Dodaj bez MAL", filled = false,
+                        "Bez powiązania z MAL", filled = false,
                         modifier = Modifier.padding(horizontal = K.gutter).fillMaxWidth(),
                         onClick = onPlain
                     )
@@ -622,7 +703,7 @@ private fun MalLinkSheet(
                     }
                     Spacer(Modifier.height(K.s4))
                     KButton(
-                        "Dodaj bez MAL", filled = false,
+                        "Bez powiązania z MAL", filled = false,
                         modifier = Modifier.padding(horizontal = K.gutter).fillMaxWidth(),
                         onClick = onPlain
                     )

@@ -3,12 +3,10 @@ package com.example.myapplication
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 @HiltViewModel
@@ -19,7 +17,7 @@ class SeriesViewModel @Inject constructor(
     private val orderStore: SeriesOrderStore,
     private val imageStore: SeriesImageStore,
     private val bookmarkStore: BookmarkStore,
-    private val jikanService: JikanService,
+    private val malLinker: MalLinker,
     private val bannerService: BannerService,
     private val progressRepository: ProgressRepository,
     private val thumbnailRepository: ThumbnailRepository,
@@ -65,10 +63,24 @@ class SeriesViewModel @Inject constructor(
 
     private var imageFetchJob: Job? = null
 
-    // Jikan info for hero banner (score + genres); fetched once per series name
-    private val _heroInfo = MutableStateFlow<JikanAnimeInfo?>(null)
-    val heroInfo: StateFlow<JikanAnimeInfo?> = _heroInfo.asStateFlow()
+    private var autoLinkJob: Job? = null
+
+    /** Powiązania z MAL (nazwa serii → dane) — ocena w hero, wyszukiwanie po tytułach MAL. */
+    val malLinks: StateFlow<Map<String, JikanAnimeInfo>> = malLinker.links
+
+    // Dane MAL serii z hero (ocena, rok) — z automatycznego powiązania.
+    private val _heroName = MutableStateFlow<String?>(null)
+    val heroInfo: StateFlow<JikanAnimeInfo?> = combine(_heroName, malLinker.links) { name, links -> links[name] }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
     private var heroInfoName: String? = null
+
+    /** Zbiór: siatka kadrów (domyślnie) albo lista-indeks. Zapamiętane między uruchomieniami. */
+    val libraryGrid: StateFlow<Boolean> = settingsStore.libraryGrid
+        .stateIn(viewModelScope, SharingStarted.Eagerly, true)
+
+    fun setLibraryGrid(grid: Boolean) {
+        viewModelScope.launch { settingsStore.saveLibraryGrid(grid) }
+    }
 
     // Wybrane w ustawieniach źródła grafik
     val heroSource: StateFlow<BannerSource> = settingsStore.heroBannerSource
@@ -185,7 +197,7 @@ class SeriesViewModel @Inject constructor(
                 }
             }
             PickerKind.POSTER -> {
-                // Podmień lokalny plakat serii (kafle Biblioteki / wyniki Szukaj).
+                // Podmień lokalny plakat serii (kafle i wiersze Zbioru).
                 viewModelScope.launch {
                     val path = imageStore.downloadPoster(seriesName, url)
                     if (path != null) {
@@ -249,8 +261,8 @@ class SeriesViewModel @Inject constructor(
     fun loadHeroInfo(seriesName: String) {
         val src = heroSource.value
         if (heroInfoName == seriesName && heroBannerSourceUsed == src) return
-        val sameSeries = heroInfoName == seriesName
         heroInfoName = seriesName
+        _heroName.value = seriesName
         heroBannerSourceUsed = src
         _heroBanner.value = null
         _heroBannerReady.value = false
@@ -261,26 +273,7 @@ class SeriesViewModel @Inject constructor(
                 _heroBanner.value = bannerService.heroBanner(seriesName, src)
                 _heroBannerReady.value = true
             }
-            if (sameSeries && _heroInfo.value != null) return@launch
-            val cached = withContext(Dispatchers.IO) { bookmarkStore.getInfo(seriesName) }
-            if (cached != null) {
-                _heroInfo.value = cached
-                // Stary cache sprzed pola "year" — dociągnij świeże dane w tle,
-                // żeby rok pojawił się w meta bez czyszczenia danych aplikacji.
-                if (cached.year == null) {
-                    val fresh = runCatching { jikanService.fetchAnimeInfoByName(seriesName) }.getOrNull()
-                    if (fresh != null && heroInfoName == seriesName) {
-                        _heroInfo.value = fresh
-                        bookmarkStore.cacheHeroInfo(seriesName, fresh)
-                    }
-                }
-                return@launch
-            }
-            val fetched = runCatching { jikanService.fetchAnimeInfoByName(seriesName) }.getOrNull()
-            if (fetched != null) {
-                _heroInfo.value = fetched
-                bookmarkStore.cacheHeroInfo(seriesName, fetched)
-            }
+            runCatching { malLinker.ensure(seriesName) }
         }
     }
 
@@ -320,6 +313,7 @@ class SeriesViewModel @Inject constructor(
                 val ordered = applyCustomOrder(merged, orderStore.getOrder())
                 _seriesScreenState.update { it.copy(series = ordered, isLoading = false) }
                 fetchSeriesImages(ordered)
+                autoLinkMal(ordered)
                 // Server reachable & list authoritative — drop thumbs/posters for
                 // series deleted on the server. NEVER do this in the catch/offline
                 // branch, or a dropped connection would wipe everything.
@@ -349,6 +343,14 @@ class SeriesViewModel @Inject constructor(
                     }
                 }
             }
+        }
+    }
+
+    /** Cały zbiór wiąże się z MAL w tle — po kolei, w tempie, na które pozwala Tenrai. */
+    private fun autoLinkMal(seriesList: List<AnimeSeriesInfo>) {
+        autoLinkJob?.cancel()
+        autoLinkJob = viewModelScope.launch {
+            runCatching { malLinker.linkAll(seriesList.map { it.name }) }
         }
     }
 
@@ -391,7 +393,9 @@ class SeriesViewModel @Inject constructor(
                 launch {
                     val localPath = imageStore.downloadFromServer(series.name, base, authHdr)
                         ?: run {
-                            val url = jikanService.fetchImageUrl(series.name) ?: return@launch
+                            // Plakat z MAL tej samej pozycji, z którą seria jest powiązana.
+                            val url = runCatching { malLinker.ensure(series.name) }.getOrNull()
+                                ?.imageUrl ?: return@launch
                             imageStore.downloadPoster(series.name, url)
                         } ?: return@launch
                     _seriesImageUrls.update { it + (series.name to localPath) }

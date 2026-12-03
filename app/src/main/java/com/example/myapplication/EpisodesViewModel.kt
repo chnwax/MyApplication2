@@ -22,6 +22,7 @@ class EpisodesViewModel @Inject constructor(
     private val progressRepository: ProgressRepository,
     private val imageStore: SeriesImageStore,
     private val jikanService: JikanService,
+    private val malLinker: MalLinker,
     private val bannerService: BannerService,
     private val notificationManager: DownloadNotificationManager,
     private val seasonsCache: SeasonsCacheStore,
@@ -42,6 +43,17 @@ class EpisodesViewModel @Inject constructor(
 
     private val _jikanLinkState = MutableStateFlow<JikanLinkState>(JikanLinkState.Idle)
     val jikanLinkState: StateFlow<JikanLinkState> = _jikanLinkState.asStateFlow()
+
+    // Dane z MAL bieżącej serii — powiązanie robi się samo, w tle.
+    private val _seriesName = MutableStateFlow("")
+    val malInfo: StateFlow<JikanAnimeInfo?> = combine(_seriesName, malLinker.links) { name, links -> links[name] }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    private val _malMatching = MutableStateFlow(false)
+    val malMatching: StateFlow<Boolean> = _malMatching.asStateFlow()
+
+    private val _bookmarked = MutableStateFlow(false)
+    val bookmarked: StateFlow<Boolean> = _bookmarked.asStateFlow()
 
     private val _posterPath = MutableStateFlow<String?>(null)
     val posterPath: StateFlow<String?> = _posterPath.asStateFlow()
@@ -84,6 +96,12 @@ class EpisodesViewModel @Inject constructor(
 
     fun loadEpisodes(seriesName: String) {
         currentSeriesName = seriesName
+        _seriesName.value = seriesName
+        _bookmarked.value = bookmarkStore.isBookmarked(seriesName)
+        viewModelScope.launch {
+            _malMatching.value = malLinker.links.value[seriesName] == null
+            try { malLinker.ensure(seriesName) } finally { _malMatching.value = false }
+        }
         thumbnailRepository.setActiveSeries(seriesName)
         _banner.value = null
         viewModelScope.launch {
@@ -329,22 +347,30 @@ class EpisodesViewModel @Inject constructor(
         thumbnailRepository.request(viewModelScope, episodeIndex, seriesName, episodePath, serverUrl.value)
     }
 
-    // ── Bookmark / Jikan ──────────────────────────────────────────────────────
+    // ── Lista / MAL ───────────────────────────────────────────────────────────
 
-    fun isBookmarked(seriesName: String): Boolean = bookmarkStore.isBookmarked(seriesName)
-    fun getBookmarkInfo(seriesName: String): JikanAnimeInfo? = bookmarkStore.getInfo(seriesName)
-
-    fun removeBookmark(seriesName: String) {
-        viewModelScope.launch { bookmarkStore.removeBookmark(seriesName) }
+    fun toggleBookmark(seriesName: String) {
+        val add = !_bookmarked.value
+        _bookmarked.value = add
+        viewModelScope.launch {
+            if (add) bookmarkStore.addBookmark(seriesName) else bookmarkStore.removeBookmark(seriesName)
+        }
     }
 
-    fun linkAndBookmark(seriesName: String, info: JikanAnimeInfo) {
+    /** Powiązanie wybrane ręcznie — automat już go nie ruszy. */
+    fun linkManually(seriesName: String, info: JikanAnimeInfo) {
         viewModelScope.launch {
-            bookmarkStore.addBookmark(seriesName, info)
+            malLinker.linkManually(seriesName, info)
             _jikanLinkState.value = JikanLinkState.Linked(info)
             val url = info.imageUrl ?: return@launch
             imageStore.downloadPoster(seriesName, url)
         }
+    }
+
+    fun isManualMalLink(seriesName: String): Boolean = malLinker.isManual(seriesName)
+
+    fun unlinkMal(seriesName: String) {
+        viewModelScope.launch { malLinker.unlink(seriesName) }
     }
 
     fun searchJikanForSeries(query: String) {
@@ -355,12 +381,12 @@ class EpisodesViewModel @Inject constructor(
             if (malId != null) {
                 val info = jikanService.fetchAnimeInfo(malId)
                 _jikanLinkState.value = if (info == null)
-                    JikanLinkState.Error("No anime found with MAL ID $malId")
+                    JikanLinkState.Error("Brak anime o ID $malId w MyAnimeList")
                 else JikanLinkState.Results(listOf(info))
             } else {
                 val results = jikanService.searchAnime(trimmed)
                 _jikanLinkState.value = if (results.isEmpty())
-                    JikanLinkState.Error("No results found on MyAnimeList")
+                    JikanLinkState.Error("Brak wyników w MyAnimeList")
                 else JikanLinkState.Results(results)
             }
         }

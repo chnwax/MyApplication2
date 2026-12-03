@@ -32,7 +32,9 @@ data class JikanAnimeInfo(
     val status: String?,
     val episodes: Int?,
     val imageUrl: String?,
-    val year: Int? = null
+    val year: Int? = null,
+    // Japanese title + synonyms — lets the library search find a series by any name.
+    val altTitles: List<String> = emptyList()
 )
 
 // ── Progress / Firestore models ───────────────────────────────────────────────

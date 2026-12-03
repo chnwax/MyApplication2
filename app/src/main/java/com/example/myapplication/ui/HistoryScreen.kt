@@ -49,6 +49,7 @@ fun HistoryScreen(
 ) {
     val history  by seriesViewModel.history.collectAsStateWithLifecycle()
     val progress by seriesViewModel.progress.collectAsStateWithLifecycle()
+    val posters  by seriesViewModel.seriesImageUrls.collectAsStateWithLifecycle()
     val haptics  = rememberHaptics()
 
     var confirmClear by remember { mutableStateOf(false) }
@@ -119,6 +120,8 @@ fun HistoryScreen(
                         val ep = progress.series[entry.series]?.episodes?.get(entry.epIndex.toString())
                         HistoryRow(
                             title       = entry.series,
+                            posterPath  = posters[entry.series],
+                            showPoster  = true,
                             epNumber    = entry.epIndex + 1,
                             whenLabel   = timeOnly(entry.at),
                             progress    = ep?.percentWatched ?: 0f,

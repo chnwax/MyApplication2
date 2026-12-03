@@ -47,6 +47,7 @@ class SettingsStore(private val context: Context) {
         private val KEY_BANNER_HERO     = stringPreferencesKey("banner_source_hero")
         private val KEY_BANNER_CONTINUE = stringPreferencesKey("banner_source_continue")
         private val KEY_DESIGN_KADR     = booleanPreferencesKey("design_kadr_applied")
+        private val KEY_LIBRARY_GRID    = booleanPreferencesKey("library_grid")
         const val DEFAULT_URL           = BuildConfig.DEFAULT_SERVER_URL
         const val HOME_SUBNET           = "192.168.0"
     }
@@ -234,6 +235,15 @@ class SettingsStore(private val context: Context) {
 
     suspend fun saveThumbFastMode(fast: Boolean) {
         context.dataStore.edit { prefs -> prefs[KEY_THUMB_FAST_MODE] = fast }
+    }
+
+    // ── Widok Zbioru ──────────────────────────────────────────────────────────
+
+    val libraryGrid: Flow<Boolean> = context.dataStore.data
+        .map { prefs -> prefs[KEY_LIBRARY_GRID] ?: true }
+
+    suspend fun saveLibraryGrid(grid: Boolean) {
+        context.dataStore.edit { prefs -> prefs[KEY_LIBRARY_GRID] = grid }
     }
 
     // ── Tryb offline ──────────────────────────────────────────────────────────

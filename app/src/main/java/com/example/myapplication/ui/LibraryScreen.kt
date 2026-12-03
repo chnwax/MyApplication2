@@ -2,8 +2,10 @@
 
 package com.example.myapplication.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -20,17 +23,23 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.outlined.FilterList
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material.icons.outlined.ViewList
+import androidx.compose.material.icons.automirrored.outlined.ViewList
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,21 +48,28 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.myapplication.AnimeSeriesInfo
 import com.example.myapplication.SeriesViewModel
+import com.example.myapplication.TitleMatch
 import com.example.myapplication.ui.components.BannerPickerDialog
 import kotlinx.coroutines.launch
 
 // ═════════════════════════════════════════════════════════════════════════════
-//  ZBIÓR — biblioteka jako indeks
+//  ZBIÓR — biblioteka i wyszukiwarka w jednym
 //
-//  Domyślnie NIE siatka plakatów, tylko gęsty indeks: numer, tytuł, stan,
-//  mały kadr. Siedem–osiem pozycji na ekran, więc szukanie oczami jest szybsze
-//  niż w siatce. Siatka kadrów jest dostępna jednym dotknięciem.
+//  Domyślnie siatka kadrów; gęsty indeks (numer, tytuł, stan, mały kadr) jest
+//  jednym dotknięciem dalej i wybór zostaje zapamiętany. Pole szukania leży
+//  nad zbiorem i zawęża dokładnie to, co widać — pisze się bez przycisku,
+//  a fraza trafia też w tytuły z MyAnimeList (angielski, japoński, synonimy).
 //  Filtry i sortowanie mieszkają w arkuszu — nie zabierają miejsca na ekranie.
 // ═════════════════════════════════════════════════════════════════════════════
 
@@ -65,11 +81,15 @@ private enum class LibSort(val label: String) {
     EPISODES("Liczba odcinków")
 }
 
+/** Klucze wyszukiwania jednej serii: nazwa folderu i wszystkie tytuły z MAL. */
+private class SearchKeys(val name: String, val mal: List<String>)
+
 @Composable
 fun LibraryScreen(
     onSeriesClick:   (String) -> Unit,
     onSeriesPlay:    (String, Int) -> Unit,
     onSettingsClick: () -> Unit,
+    active: Boolean = true,              // strona pagera stoi na wierzchu
     viewModel: SeriesViewModel = hiltViewModel()
 ) {
     val state       by viewModel.seriesScreenState.collectAsStateWithLifecycle()
@@ -77,25 +97,40 @@ fun LibraryScreen(
     val progress    by viewModel.progress.collectAsStateWithLifecycle()
     val history     by viewModel.history.collectAsStateWithLifecycle()
     val downloaded  by viewModel.downloadedSeries.collectAsStateWithLifecycle()
+    val malLinks    by viewModel.malLinks.collectAsStateWithLifecycle()
+    val grid        by viewModel.libraryGrid.collectAsStateWithLifecycle()
     val pickerFor   by viewModel.bannerPickerFor.collectAsStateWithLifecycle()
     val pickerOpts  by viewModel.bannerOptions.collectAsStateWithLifecycle()
     val pickerBusy  by viewModel.bannerOptionsLoading.collectAsStateWithLifecycle()
 
-    var grid   by rememberSaveable { mutableStateOf(false) }
+    var query  by rememberSaveable { mutableStateOf("") }
     var sort   by rememberSaveable { mutableStateOf(LibSort.DEFAULT) }
     var status by rememberSaveable { mutableStateOf(WatchStatus.ALL) }
     var sheet  by remember { mutableStateOf(false) }
 
-    val haptics    = rememberHaptics()
-    val listState  = rememberLazyListState()
-    val scope      = rememberCoroutineScope()
-    val bottomInset = navBarInset()
+    val haptics      = rememberHaptics()
+    val listState    = rememberLazyListState()
+    val gridState    = rememberLazyGridState()
+    val scope        = rememberCoroutineScope()
+    val keyboard     = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+    val bottomInset  = navBarInset()
 
     val recentOrder = remember(history) {
         history.mapIndexed { i, e -> e.series to i }.toMap()
     }
 
-    val items = remember(state.series, progress.series, sort, status, downloaded, recentOrder) {
+    val searchKeys = remember(state.series, malLinks) {
+        state.series.associate { s ->
+            val mal = malLinks[s.name]?.let { listOfNotNull(it.title, it.titleEnglish) + it.altTitles }
+            s.name to SearchKeys(TitleMatch.key(s.name), mal.orEmpty().map(TitleMatch::key))
+        }
+    }
+
+    val q = remember(query) { TitleMatch.key(query) }
+    val searching = query.isNotBlank()
+
+    val items = remember(state.series, progress.series, sort, status, downloaded, recentOrder, q, searchKeys) {
         val stats = state.series.associateWith { seriesStat(it, progress.series[it.name]) }
         val filtered = state.series.filter { s ->
             val st = stats[s]!!
@@ -107,13 +142,19 @@ fun LibraryScreen(
                 WatchStatus.DOWNLOADED  -> s.name in downloaded
             }
         }
-        when (sort) {
+        val sorted = when (sort) {
             LibSort.DEFAULT  -> filtered
             LibSort.ALPHA    -> filtered.sortedBy { it.name.lowercase() }
             LibSort.RECENT   -> filtered.sortedBy { recentOrder[it.name] ?: Int.MAX_VALUE }
             LibSort.PROGRESS -> filtered.sortedByDescending { stats[it]!!.fraction }
             LibSort.EPISODES -> filtered.sortedByDescending { it.episodeCount }
         }
+        if (q.isEmpty()) sorted
+        else sorted
+            .mapNotNull { s -> searchRank(searchKeys[s.name], q)?.let { s to it } }
+            // Stabilne: w obrębie jednej rangi zostaje wybrane sortowanie.
+            .sortedBy { it.second }
+            .map { it.first }
     }
 
     val counts = remember(state.series, progress.series, downloaded) {
@@ -127,7 +168,35 @@ fun LibraryScreen(
         )
     }
 
-    Column(Modifier.fillMaxSize().background(ColorBackground)) {
+    // Nowa fraza / filtr / sortowanie → na górę. Klucz jest zapisywany, więc
+    // powrót ze szczegółów serii nie gubi miejsca, w którym stała lista.
+    var appliedView by rememberSaveable { mutableStateOf("") }
+    val viewKey = "$q|$status|$sort"
+    LaunchedEffect(viewKey) {
+        if (appliedView == viewKey) return@LaunchedEffect
+        val first = appliedView.isEmpty()
+        appliedView = viewKey
+        if (!first) { if (grid) gridState.scrollToItem(0) else listState.scrollToItem(0) }
+    }
+
+    // Przewinięcie palcem chowa klawiaturę — wyniki mają cały ekran.
+    val gridDragged by gridState.interactionSource.collectIsDraggedAsState()
+    val listDragged by listState.interactionSource.collectIsDraggedAsState()
+    LaunchedEffect(gridDragged || listDragged) {
+        if (gridDragged || listDragged) { keyboard?.hide(); focusManager.clearFocus() }
+    }
+
+    // Tylko gdy Zbiór naprawdę widać — skomponowany obok TERAZ nie może łapać Wstecz.
+    BackHandler(enabled = active && searching) { query = ""; focusManager.clearFocus() }
+
+    val showRail = sort == LibSort.ALPHA && !searching && items.size >= 24
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(ColorBackground)
+            .imePadding()
+    ) {
         Spacer(Modifier.height(statusBarInset() + K.s5))
 
         ScreenHeader(
@@ -135,10 +204,10 @@ fun LibraryScreen(
             eyebrow = "Biblioteka",
             actions = {
                 KIconButton(
-                    icon               = if (grid) Icons.Outlined.ViewList else Icons.Outlined.GridView,
-                    contentDescription = if (grid) "Widok indeksu" else "Widok kadrów",
+                    icon               = if (grid) Icons.AutoMirrored.Outlined.ViewList else Icons.Outlined.GridView,
+                    contentDescription = if (grid) "Widok listy" else "Widok siatki",
                     tint               = ColorTextMuted,
-                    onClick            = { grid = !grid; haptics.tick() }
+                    onClick            = { viewModel.setLibraryGrid(!grid); haptics.tick() }
                 )
                 KIconButton(
                     icon               = Icons.Outlined.Tune,
@@ -149,7 +218,13 @@ fun LibraryScreen(
             }
         )
 
-        Spacer(Modifier.height(K.s5))
+        Spacer(Modifier.height(K.s4))
+
+        SearchLine(
+            query    = query,
+            onChange = { query = it },
+            onDone   = { keyboard?.hide() }
+        )
 
         // Pasek stanu widoku: co widać, jak posortowane, ile pozycji.
         Row(
@@ -168,64 +243,87 @@ fun LibraryScreen(
             Spacer(Modifier.width(K.s2))
             Text(sort.label.uppercase(), style = T.meta, color = ColorTextMuted, maxLines = 1)
             Spacer(Modifier.weight(1f))
-            Text("${items.size}", style = T.meta, color = ColorTextMuted)
+            Text(
+                if (searching) "${items.size} ${plResults(items.size).uppercase()}" else "${items.size}",
+                style = T.meta,
+                color = if (searching) ColorAccent else ColorTextMuted
+            )
         }
         Hairline()
 
-        if (items.isEmpty()) {
-            EmptyState(
-                label  = if (state.series.isEmpty()) "Zbiór jest pusty" else "Nic tu nie pasuje",
-                hint   = state.error ?: "Zmień filtr, żeby zobaczyć więcej.",
+        when {
+            state.series.isEmpty() -> EmptyState(
+                label = "Zbiór jest pusty",
+                hint  = state.error ?: "Brak serii na serwerze."
+            )
+
+            items.isEmpty() && searching -> EmptyState(
+                label  = "Brak trafień",
+                hint   = "Nic nie pasuje do „${query.trim()}”.",
                 action = if (status != WatchStatus.ALL) ({
-                    KButton("Pokaż wszystko", filled = false) { status = WatchStatus.ALL }
+                    KButton("Szukaj we wszystkich", filled = false) { status = WatchStatus.ALL }
                 }) else null
             )
-        } else if (grid) {
-            LazyVerticalGrid(
-                columns               = GridCells.Fixed(3),
-                modifier              = Modifier.fillMaxSize(),
-                contentPadding        = PaddingValues(
-                    start = K.gutter, end = K.gutter, top = K.s4, bottom = bottomInset + K.s6
-                ),
-                horizontalArrangement = Arrangement.spacedBy(K.s2),
-                verticalArrangement   = Arrangement.spacedBy(K.s5)
-            ) {
-                items(items, key = { it.name }) { series ->
-                    PosterTile(
-                        series      = series,
-                        posterPath  = imageUrls[series.name],
-                        stat        = seriesStat(series, progress.series[series.name]),
-                        onClick     = { onSeriesClick(series.name) },
-                        onLongClick = { haptics.long(); viewModel.openPosterPicker(series.name) }
-                    )
+
+            items.isEmpty() -> EmptyState(
+                label  = "Nic tu nie pasuje",
+                hint   = "Zmień filtr, żeby zobaczyć więcej.",
+                action = {
+                    KButton("Pokaż wszystko", filled = false) { status = WatchStatus.ALL }
                 }
-            }
-        } else {
-            Box(Modifier.fillMaxSize()) {
-                LazyColumn(
-                    state          = listState,
-                    modifier       = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = bottomInset + K.s6)
-                ) {
-                    itemsIndexed(items, key = { _, s -> s.name }) { index, series ->
-                        val stat = seriesStat(series, progress.series[series.name])
-                        SeriesIndexRow(
-                            index       = index,
-                            series      = series,
-                            posterPath  = imageUrls[series.name],
-                            stat        = stat,
-                            onClick     = { onSeriesClick(series.name) },
-                            onLongClick = { haptics.long(); viewModel.openPosterPicker(series.name) },
-                            onPlay      = {
-                                haptics.confirm()
-                                onSeriesPlay(series.name, nextEpisodeIndex(progress.series[series.name]))
-                            }
-                        )
+            )
+
+            else -> Box(Modifier.fillMaxSize()) {
+                if (grid) {
+                    LazyVerticalGrid(
+                        state                 = gridState,
+                        columns               = GridCells.Fixed(3),
+                        modifier              = Modifier.fillMaxSize(),
+                        contentPadding        = PaddingValues(
+                            start  = K.gutter,
+                            end    = if (showRail) RAIL_WIDTH + K.s1 else K.gutter,
+                            top    = K.s4,
+                            bottom = bottomInset + K.s6
+                        ),
+                        horizontalArrangement = Arrangement.spacedBy(K.s2),
+                        verticalArrangement   = Arrangement.spacedBy(K.s5)
+                    ) {
+                        items(items, key = { it.name }) { series ->
+                            PosterTile(
+                                series      = series,
+                                posterPath  = imageUrls[series.name],
+                                stat        = seriesStat(series, progress.series[series.name]),
+                                onClick     = { keyboard?.hide(); onSeriesClick(series.name) },
+                                onLongClick = { haptics.long(); viewModel.openPosterPicker(series.name) }
+                            )
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        state          = listState,
+                        modifier       = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(bottom = bottomInset + K.s6)
+                    ) {
+                        itemsIndexed(items, key = { _, s -> s.name }) { index, series ->
+                            SeriesIndexRow(
+                                index       = index,
+                                series      = series,
+                                posterPath  = imageUrls[series.name],
+                                stat        = seriesStat(series, progress.series[series.name]),
+                                onClick     = { keyboard?.hide(); onSeriesClick(series.name) },
+                                onLongClick = { haptics.long(); viewModel.openPosterPicker(series.name) },
+                                onPlay      = {
+                                    haptics.confirm()
+                                    keyboard?.hide()
+                                    onSeriesPlay(series.name, nextEpisodeIndex(progress.series[series.name]))
+                                }
+                            )
+                        }
                     }
                 }
 
-                // Szyna liter — tylko przy sortowaniu alfabetycznym i długiej liście.
-                if (sort == LibSort.ALPHA && items.size >= 24) {
+                // Szyna liter — tylko przy sortowaniu alfabetycznym i długim zbiorze.
+                if (showRail) {
                     AlphabetRail(
                         items    = items,
                         modifier = Modifier
@@ -233,7 +331,9 @@ fun LibraryScreen(
                             .padding(bottom = bottomInset),
                         onJump   = { idx ->
                             haptics.tick()
-                            scope.launch { listState.scrollToItem(idx) }
+                            scope.launch {
+                                if (grid) gridState.scrollToItem(idx) else listState.scrollToItem(idx)
+                            }
                         }
                     )
                 }
@@ -244,6 +344,19 @@ fun LibraryScreen(
     if (sheet) {
         KSheet(onDismiss = { sheet = false }, label = "Widok zbioru") {
             Column(Modifier.padding(bottom = K.s8)) {
+                Text(
+                    "UKŁAD",
+                    style    = T.label,
+                    color    = ColorTextMuted,
+                    modifier = Modifier.padding(horizontal = K.gutter, vertical = K.s2)
+                )
+                SheetOption(label = "Siatka", selected = grid) {
+                    viewModel.setLibraryGrid(true); haptics.tick()
+                }
+                SheetOption(label = "Lista", selected = !grid) {
+                    viewModel.setLibraryGrid(false); haptics.tick()
+                }
+                Spacer(Modifier.height(K.s5))
                 Text(
                     "POKAŻ",
                     style    = T.label,
@@ -281,6 +394,77 @@ fun LibraryScreen(
             onDismiss  = { viewModel.closeBannerPicker() }
         )
     }
+}
+
+private val RAIL_WIDTH = 26.dp
+
+/**
+ * 0 = nazwa zaczyna się od frazy, 1 = zawiera ją, 2 = trafienie tylko w tytułach
+ * z MAL, null = brak trafienia. Porównanie po samych literach i cyfrach, więc
+ * „one piece", „onepiece" i „One-Piece" znaczą to samo.
+ */
+private fun searchRank(keys: SearchKeys?, q: String): Int? {
+    keys ?: return null
+    return when {
+        keys.name.startsWith(q)         -> 0
+        q in keys.name                  -> 1
+        keys.mal.any { q in it }        -> 2
+        else                            -> null
+    }
+}
+
+/** Pole szukania: linia z monospace'owym znakiem zachęty, nie karta ani pigułka. */
+@Composable
+private fun SearchLine(
+    query: String,
+    onChange: (String) -> Unit,
+    onDone: () -> Unit
+) {
+    var focused by remember { mutableStateOf(false) }
+    Row(
+        modifier          = Modifier
+            .fillMaxWidth()
+            .height(52.dp)
+            .padding(horizontal = K.gutter),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text("›", style = T.numBig, color = ColorAccent)
+        Spacer(Modifier.width(K.s3))
+        Box(Modifier.weight(1f)) {
+            if (query.isEmpty()) {
+                Text("szukaj w zbiorze…", style = T.title, color = ColorTextMuted.copy(alpha = 0.7f))
+            }
+            BasicTextField(
+                value           = query,
+                onValueChange   = onChange,
+                singleLine      = true,
+                textStyle       = T.title.copy(color = ColorTextPrimary),
+                cursorBrush     = SolidColor(ColorAccent),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { onDone() }),
+                modifier        = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { focused = it.isFocused }
+            )
+        }
+        if (query.isNotEmpty()) {
+            KIconButton(
+                icon               = Icons.Filled.Close,
+                contentDescription = "Wyczyść",
+                tint               = ColorTextMuted,
+                size               = 40.dp,
+                iconSize           = 16.dp,
+                onClick            = { onChange("") }
+            )
+        }
+    }
+    Box(
+        Modifier
+            .padding(horizontal = K.gutter)
+            .fillMaxWidth()
+            .height(1.dp)
+            .background(if (focused || query.isNotEmpty()) ColorAccent else ColorHairlineStrong)
+    )
 }
 
 /** Pozycja listy w arkuszu — pełna szerokość, znacznik po lewej, licznik po prawej. */
@@ -330,7 +514,7 @@ private fun AlphabetRail(
         map
     }
     Column(
-        modifier            = modifier.width(26.dp),
+        modifier            = modifier.width(RAIL_WIDTH),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {

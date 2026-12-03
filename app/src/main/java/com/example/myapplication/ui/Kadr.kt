@@ -41,25 +41,36 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.BlurredEdgeTreatment
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import java.io.File
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -551,4 +562,140 @@ fun KSheet(
     ) {
         content()
     }
+}
+
+// ── Poświata ──────────────────────────────────────────────────────────────────
+
+/**
+ * Poświata — grafika bieżącej serii rozmyta do samej barwy, leżąca pod całym
+ * ekranem. Z kadru zostaje tylko kolor, który rozlewa się pod listę i nagłówki,
+ * więc każda seria ma własną temperaturę ekranu, a treść dalej leży na sadzy.
+ *
+ * Obraz idzie w miniaturze (64 px): rozmycie i tak zjada szczegóły, a mała
+ * bitmapa nic nie kosztuje. Warstwa jest statyczna — przewijana treść nad nią
+ * nie zmusza jej do ponownego rysowania.
+ */
+@Composable
+fun AmbientGlow(
+    path: String?,
+    modifier: Modifier = Modifier,
+    strength: Float = 0.5f
+) {
+    val model   = rememberArtModel(path)
+    val context = LocalContext.current
+    val request = remember(model) {
+        model?.let { ImageRequest.Builder(context).data(it).size(64).crossfade(700).build() }
+    }
+    Box(modifier.fillMaxSize().background(ColorBackground)) {
+        if (request != null) {
+            AsyncImage(
+                model              = request,
+                contentDescription = null,
+                contentScale       = ContentScale.Crop,
+                modifier           = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        alpha  = strength
+                        scaleX = 1.25f
+                        scaleY = 1.25f
+                    }
+                    .blur(56.dp, BlurredEdgeTreatment.Unbounded)
+            )
+        }
+        // Barwa najmocniejsza u góry, w dół wraca papier — długie listy czyta
+        // się na sadzy, nie na kolorowej plamie.
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        0.00f to ColorBackground.copy(alpha = 0.10f),
+                        0.45f to ColorBackground.copy(alpha = 0.62f),
+                        1.00f to ColorBackground.copy(alpha = 0.94f)
+                    )
+                )
+        )
+    }
+}
+
+/**
+ * Obraz gaśnie ku dołowi do pełnej przezroczystości (zamiast przechodzić
+ * w kolor tła). Dzięki temu pod spodem może leżeć poświata i między kadrem
+ * a listą nie powstaje pas innej barwy.
+ */
+fun Modifier.fadeOutBottom(from: Float = 0.5f): Modifier = this
+    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+    .drawWithContent {
+        drawContent()
+        drawRect(
+            brush     = Brush.verticalGradient(from to Color.Black, 1f to Color.Transparent),
+            blendMode = BlendMode.DstIn
+        )
+    }
+
+/**
+ * Cień pod tytuł leżący na kadrze, który gaśnie (`fadeOutBottom`). Najciemniej
+ * jest tam, gdzie obraz jeszcze widać, a przy samej dolnej krawędzi schodzi do
+ * zera — inaczej kończyłby się ostrą kreską w miejscu, gdzie zaczyna się
+ * poświata, i kadr odcinałby się od reszty ekranu.
+ */
+@Composable
+fun BoxScope.TextScrim(height: Dp, color: Color = ColorBackground, strength: Float = 0.55f) {
+    Box(
+        Modifier
+            .align(Alignment.BottomCenter)
+            .fillMaxWidth()
+            .height(height)
+            .background(
+                Brush.verticalGradient(
+                    0.00f to Color.Transparent,
+                    0.55f to color.copy(alpha = strength),
+                    0.80f to color.copy(alpha = strength * 0.6f),
+                    1.00f to Color.Transparent
+                )
+            )
+    )
+}
+
+/** Cień liter — tytuł zostaje czytelny na jasnej klatce bez ciemnego pasa pod spodem. */
+val TitleShadow = androidx.compose.ui.graphics.Shadow(
+    color      = Color.Black.copy(alpha = 0.6f),
+    offset     = Offset(0f, 2f),
+    blurRadius = 18f
+)
+
+// ── Tytuł dopasowany do slotu ─────────────────────────────────────────────────
+
+/**
+ * Tekst, który zmniejsza krój, dopóki nie zmieści się w `maxLines`. Slot ma
+ * stałą wysokość niezależnie od tytułu — „Naruto" i czterdziestoznakowa nazwa
+ * zajmują to samo miejsce, długa po prostu jest drobniejsza. Do czasu, aż
+ * rozmiar się ustali, tekst nie jest rysowany, więc nie widać przeskoku.
+ */
+@Composable
+fun AutoFitText(
+    text: String,
+    style: TextStyle,
+    color: Color,
+    modifier: Modifier = Modifier,
+    maxLines: Int = 3,
+    minScale: Float = 0.6f
+) {
+    var scale by remember(text, style) { mutableStateOf(1f) }
+    var ready by remember(text, style) { mutableStateOf(false) }
+    Text(
+        text         = text,
+        style        = style.copy(
+            fontSize   = style.fontSize * scale,
+            lineHeight = style.lineHeight * scale
+        ),
+        color        = color,
+        maxLines     = maxLines,
+        overflow     = TextOverflow.Ellipsis,
+        onTextLayout = { r ->
+            if (r.hasVisualOverflow && scale > minScale) scale = (scale - 0.08f).coerceAtLeast(minScale)
+            else ready = true
+        },
+        modifier     = modifier.drawWithContent { if (ready) drawContent() }
+    )
 }

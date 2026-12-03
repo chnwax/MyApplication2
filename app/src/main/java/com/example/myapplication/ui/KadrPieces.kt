@@ -155,7 +155,7 @@ data class SeriesStat(
 
 fun seriesStat(info: AnimeSeriesInfo, sp: SeriesProgress?): SeriesStat {
     val total   = info.episodeCount.coerceAtLeast(0)
-    val eps     = sp?.episodes.orEmpty()
+    val eps     = realEpisodes(sp, total)
     val watched = eps.count { it.value.watched }
     val touched = eps.any { it.value.watched || it.value.time > 0.0 }
     val done    = total > 0 && watched >= total
@@ -169,7 +169,19 @@ fun seriesStat(info: AnimeSeriesInfo, sp: SeriesProgress?): SeriesStat {
     )
 }
 
-// ── Wiersz indeksu (Zbiór, Szukaj) ────────────────────────────────────────────
+/**
+ * Wpisy postępu tylko dla odcinków, które seria naprawdę ma. W danych potrafi
+ * wisieć „duch" — np. wpis dla indeksu 9 przy trzech filmach, zaczęty na
+ * sekundę — i bez tego filtra skończona seria wracałaby do „W toku".
+ * Przy nieznanej liczbie odcinków (0) nie ma czego odciąć.
+ */
+fun realEpisodes(sp: SeriesProgress?, episodeCount: Int): Map<String, EpisodeProgress> {
+    val eps = sp?.episodes.orEmpty()
+    if (episodeCount <= 0) return eps
+    return eps.filterKeys { k -> k.toIntOrNull()?.let { it in 0 until episodeCount } == true }
+}
+
+// ── Wiersz indeksu (Zbiór — widok listy) ──────────────────────────────────────
 
 /**
  * Pozycja biblioteki w formie wiersza indeksu: numer porządkowy MONO, tytuł
@@ -318,6 +330,19 @@ fun PosterTile(
                 ) {
                     Icon(Icons.Filled.Check, null, tint = ColorWatched, modifier = Modifier.size(12.dp))
                 }
+            } else if (stat.started) {
+                // Seria w toku: na okładce widać, na którym odcinku się stoi.
+                Text(
+                    text     = "ODC ${"%02d".format(stat.lastEpIndex + 1)}",
+                    style    = T.meta.copy(fontSize = 10.sp),
+                    color    = ColorAccent,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp)
+                        .background(ColorBackground.copy(alpha = 0.82f))
+                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                )
             }
         }
         Spacer(Modifier.height(K.s2))
@@ -406,6 +431,10 @@ fun ContinueCard(
 
 // ── Wiersz historii ───────────────────────────────────────────────────────────
 
+/**
+ * Wiersz historii. Z plakatem (`posterPath`) jest wyższy i numer odcinka
+ * schodzi do metadanych — seria rozpoznawana jest po okładce, nie po tytule.
+ */
 @Composable
 fun HistoryRow(
     title: String,
@@ -414,6 +443,8 @@ fun HistoryRow(
     progress: Float,
     watched: Boolean,
     modifier: Modifier = Modifier,
+    posterPath: String? = null,
+    showPoster: Boolean = false,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null
 ) {
@@ -421,17 +452,37 @@ fun HistoryRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(K.rowDense)
+                .height(if (showPoster) 76.dp else K.rowDense)
                 .kClickable(onLongClick = onLongClick, onClick = onClick)
                 .padding(horizontal = K.gutter),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text     = "%02d".format(epNumber),
-                style    = T.num,
-                color    = if (watched) ColorWatched else ColorAccent,
-                modifier = Modifier.width(30.dp)
-            )
+            if (showPoster) {
+                Box(Modifier.width(40.dp).aspectRatio(2f / 3f)) {
+                    Art(
+                        path               = posterPath,
+                        contentDescription = null,
+                        dimmed             = watched,
+                        modifier           = Modifier.fillMaxSize()
+                    )
+                    if (!watched && progress > 0f) {
+                        ProgressRail(
+                            progress   = progress,
+                            modifier   = Modifier.fillMaxWidth().align(Alignment.BottomCenter),
+                            height     = 2.dp,
+                            trackColor = Color.Black.copy(alpha = 0.5f)
+                        )
+                    }
+                }
+                Spacer(Modifier.width(K.s4))
+            } else {
+                Text(
+                    text     = "%02d".format(epNumber),
+                    style    = T.num,
+                    color    = if (watched) ColorWatched else ColorAccent,
+                    modifier = Modifier.width(30.dp)
+                )
+            }
             Column(Modifier.weight(1f).padding(end = K.s3)) {
                 Text(
                     text     = title,
@@ -440,12 +491,24 @@ fun HistoryRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Spacer(Modifier.height(3.dp))
-                Text(
-                    text  = if (watched) "OBEJRZANY" else "${(progress * 100).toInt()}%",
-                    style = T.meta,
-                    color = ColorTextMuted
-                )
+                Spacer(Modifier.height(4.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (showPoster) {
+                        Text(
+                            "ODC ${"%02d".format(epNumber)}",
+                            style = T.meta,
+                            color = if (watched) ColorWatched else ColorAccent
+                        )
+                        Spacer(Modifier.width(K.s2))
+                        Text("·", style = T.meta, color = ColorTextMuted)
+                        Spacer(Modifier.width(K.s2))
+                    }
+                    Text(
+                        text  = if (watched) "OBEJRZANY" else "${(progress * 100).toInt()}%",
+                        style = T.meta,
+                        color = ColorTextMuted
+                    )
+                }
             }
             Text(whenLabel.uppercase(), style = T.meta, color = ColorTextMuted)
         }
@@ -455,10 +518,15 @@ fun HistoryRow(
 
 // ── Wiersz odcinka ────────────────────────────────────────────────────────────
 
+/** Wysokość wiersza odcinka — kadr 16:9 musi być rozpoznawalny po obrazku. */
+private val EP_ROW = 82.dp
+
 /**
- * Gęsty wiersz odcinka: numer MONO, mały kadr 16:9, tytuł, stan. Wysokość 64 dp
- * — na ekranie mieści się ~8 pozycji, więc lista stu odcinków jest przewijalna
- * w kilka ruchów. Bieżący odcinek ma akcentową krawędź i podświetlone tło.
+ * Wiersz odcinka: duży kadr 16:9 z numerem wpisanym w róg i postępem leżącym
+ * na dolnej krawędzi obrazu, obok tytuł (do dwóch linii) i stan. Odcinek
+ * rozpoznaje się po klatce, nie po numerze. Bieżący ma akcentową krawędź
+ * i podświetlone tło; pozostałe wiersze są przezroczyste, żeby spod listy
+ * przebijała poświata serii.
  *
  * Przeciągnięcie w lewo uruchamia szybką akcję pobierania; przycisk pobierania
  * zostaje widoczny, bo gest nie może być jedyną drogą do funkcji.
@@ -494,11 +562,13 @@ fun EpisodeRow(
             episode.downloadState is DownloadState.Paused      -> "WZNÓW"
             else -> "POBIERZ"
         }
-        if (swipeLabel != null) {
+        // Warstwa istnieje tylko w trakcie gestu — wiersz jest przezroczysty,
+        // więc w spoczynku przebijałaby spod niego.
+        if (swipeLabel != null && offsetX < -0.5f) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(K.row)
+                    .height(EP_ROW)
                     .background(ColorAccentSoft)
                     .padding(end = K.gutter),
                 horizontalArrangement = Arrangement.End,
@@ -512,7 +582,15 @@ fun EpisodeRow(
             modifier = Modifier
                 .offset { IntOffset(offsetX.roundToInt(), 0) }
                 .fillMaxWidth()
-                .background(if (isCurrent) ColorElevated else ColorBackground)
+                .background(
+                    when {
+                        // W trakcie gestu wiersz musi być pełny, inaczej przez
+                        // niego prześwituje warstwa „POBIERZ".
+                        offsetX < -0.5f -> if (isCurrent) ColorElevated else ColorBackground
+                        isCurrent       -> ColorElevated.copy(alpha = 0.78f)
+                        else            -> Color.Transparent
+                    }
+                )
                 .draggable(
                     orientation = Orientation.Horizontal,
                     state = rememberDraggableState { delta ->
@@ -535,7 +613,7 @@ fun EpisodeRow(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(K.row)
+                    .height(EP_ROW)
                     .kClickable(onLongClick = onLongClick, onClick = onClick),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -546,34 +624,54 @@ fun EpisodeRow(
                         .background(if (isCurrent) ColorAccent else Color.Transparent)
                 )
                 Spacer(Modifier.width(K.gutter - 2.dp))
-                Text(
-                    text     = "%02d".format(episode.index + 1),
-                    style    = T.num,
-                    color    = when {
-                        isCurrent -> ColorAccent
-                        watched   -> ColorWatched
-                        else      -> ColorTextMuted
-                    },
-                    modifier = Modifier.width(26.dp)
-                )
-                Spacer(Modifier.width(K.s2))
-                Box(Modifier.width(64.dp).height(36.dp)) {
+                Box(Modifier.width(116.dp).aspectRatio(16f / 9f)) {
                     Art(
                         path               = thumbPath,
                         contentDescription = null,
-                        dimmed             = watched,
+                        dimmed             = watched && !isCurrent,
                         modifier           = Modifier.fillMaxSize()
                     )
                     if (isCurrent) {
                         Box(
-                            Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.35f)),
+                            Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.38f)),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 Icons.Filled.PlayArrow, null,
-                                tint = ColorAccent, modifier = Modifier.size(18.dp)
+                                tint = ColorAccent, modifier = Modifier.size(22.dp)
                             )
                         }
+                    }
+                    // Numer wpisany w róg klatki — na ciemnej płytce, żeby był
+                    // czytelny na każdym obrazie.
+                    Text(
+                        text     = "%02d".format(episode.index + 1),
+                        style    = T.meta.copy(fontWeight = androidx.compose.ui.text.font.FontWeight(700)),
+                        color    = if (isCurrent) ColorAccent else Color.White,
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(4.dp)
+                            .background(Color.Black.copy(alpha = 0.62f))
+                            .padding(horizontal = 4.dp, vertical = 1.dp)
+                    )
+                    if (watched) {
+                        Box(
+                            Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(4.dp)
+                                .size(16.dp)
+                                .background(Color.Black.copy(alpha = 0.62f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Filled.Check, null, tint = ColorWatched, modifier = Modifier.size(11.dp))
+                        }
+                    } else if (pct > 0f) {
+                        ProgressRail(
+                            progress   = pct,
+                            modifier   = Modifier.fillMaxWidth().align(Alignment.BottomCenter),
+                            height     = 3.dp,
+                            trackColor = Color.Black.copy(alpha = 0.5f)
+                        )
                     }
                 }
                 Spacer(Modifier.width(K.s3))
@@ -582,7 +680,7 @@ fun EpisodeRow(
                         text     = episode.displayName,
                         style    = T.titleSmall,
                         color    = if (watched && !isCurrent) ColorWatched else ColorTextPrimary,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                     Spacer(Modifier.height(3.dp))
@@ -638,11 +736,8 @@ fun EpisodeRow(
                 )
                 Spacer(Modifier.width(K.s2))
             }
-            Box(Modifier.fillMaxWidth().height(1.dp).background(ColorHairline)) {
-                if (pct > 0f && !watched) {
-                    Box(Modifier.fillMaxWidth(pct).fillMaxHeight().background(ColorAccent))
-                }
-            }
+            // Postęp leży już na kadrze — tu zostaje sam włosek.
+            Hairline(Modifier.padding(start = K.gutter))
         }
     }
 }

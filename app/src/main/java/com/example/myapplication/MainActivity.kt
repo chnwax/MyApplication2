@@ -8,13 +8,10 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -40,7 +37,6 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.PlayCircleOutline
-import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -48,9 +44,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.zIndex
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -121,9 +115,10 @@ class MainActivity : ComponentActivity() {
 // ═════════════════════════════════════════════════════════════════════════════
 //  Nawigacja
 //
-//  Trzy szczyty: TERAZ / ZBIÓR / SZUKAJ — przesuwane palcem, zawsze w zasięgu
-//  kciuka. Ustawienia, Historia, Pobrane i „X" żyją poza paskiem: wchodzi się
-//  do nich z nagłówków ekranów, bo używa się ich rzadko.
+//  Dwa szczyty: TERAZ / ZBIÓR — przesuwane palcem w bok, zawsze w zasięgu
+//  kciuka. Szukanie mieszka w Zbiorze, nad samą biblioteką. Ustawienia,
+//  Historia, Pobrane i „X" żyją poza paskiem: wchodzi się do nich z nagłówków
+//  ekranów, bo używa się ich rzadko.
 // ═════════════════════════════════════════════════════════════════════════════
 
 private data class TabItem(val icon: ImageVector, val label: String)
@@ -131,7 +126,6 @@ private data class TabItem(val icon: ImageVector, val label: String)
 private val kadrTabs = listOf(
     TabItem(Icons.Outlined.PlayCircleOutline, "Teraz"),
     TabItem(Icons.Outlined.GridView,          "Zbiór"),
-    TabItem(Icons.Outlined.Search,            "Szukaj"),
 )
 
 @Composable
@@ -266,95 +260,45 @@ private fun TabsScreen(
     onHistoryClick:  () -> Unit,
     seriesViewModel: SeriesViewModel
 ) {
-    // Pager trzyma tylko TERAZ i SZUKAJ — te wjeżdżają bokiem, palcem. ZBIÓR
-    // leży poza nim i wysuwa się z dołu, bo pionowy gest kolidowałby z listami.
-    val pagerState   = rememberPagerState(pageCount = { 2 })
+    // TERAZ i ZBIÓR leżą obok siebie — przechodzi się palcem w bok albo
+    // dotknięciem paska. Stan pagera jest zapisywany, więc powrót ze szczegółów
+    // serii wraca na tę samą stronę; zimny start zawsze otwiera TERAZ.
+    val pagerState   = rememberPagerState(pageCount = { kadrTabs.size })
     val scope        = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     val haptics      = rememberHaptics()
 
-    var libraryOpen  by remember { mutableStateOf(false) }
-    var libraryOnTop by remember { mutableStateOf(false) }
-    var selected     by remember { mutableIntStateOf(0) }
-
-    // Przesunięcie całej warstwy pagera w ułamkach szerokości ekranu. Służy tylko
-    // wychodzeniu ze Zbioru — wtedy strona nasuwa się na niego z boku.
-    val pagerSlide = remember { Animatable(0f) }
-
-    // Defeat process-death restore: always open on TERAZ, never on a restored page
-    // with a restored-focus text field (which would drag the pager back to Szukaj).
-    LaunchedEffect(Unit) {
-        pagerState.scrollToPage(0)
-        focusManager.clearFocus(force = true)
-    }
-
-    // Przesuw palcem między TERAZ a SZUKAJ sam przestawia znacznik w pasku.
-    LaunchedEffect(Unit) {
-        snapshotFlow { pagerState.currentPage }.collect { page ->
-            if (!libraryOpen) selected = if (page == 0) 0 else 2
+    // Ruszenie strony zdejmuje fokus z pola szukania w Zbiorze — aktywne pole
+    // tekstowe przyciągałoby pager z powrotem do swojej strony.
+    LaunchedEffect(pagerState) {
+        snapshotFlow { pagerState.isScrollInProgress }.collect { moving ->
+            if (moving) focusManager.clearFocus(force = true)
         }
     }
 
     fun goTo(index: Int) {
-        if (selected != index) haptics.tick()
-        // Fokus zawsze zdejmowany przed przejściem: pole tekstowe Szukaj, gdy
-        // zostanie aktywne, przyciąga pager z powrotem do swojej strony.
+        if (pagerState.currentPage != index) haptics.tick()
         focusManager.clearFocus(force = true)
-        selected = index
-
-        if (index == 1) {
-            libraryOnTop = true
-            libraryOpen  = true
-            return
-        }
-
-        val page = if (index == 0) 0 else 1
-        if (!libraryOpen) {
-            scope.launch { pagerState.animateScrollToPage(page) }
-            return
-        }
-
-        // Wyjście ze Zbioru: panel zostaje nieruchomo pod spodem, a warstwa pagera
-        // — przestawiona już na docelową stronę — wjeżdża na niego z boku.
-        libraryOnTop = false
-        scope.launch {
-            // Odsunięcie przed przestawieniem strony: inaczej przez klatkę widać
-            // docelowy ekran stojący już na miejscu, zanim ruszy wjazd.
-            pagerSlide.snapTo(if (index == 2) 1f else -1f)
-            pagerState.scrollToPage(page)
-            pagerSlide.animateTo(0f, tween(K.ENTER, easing = K.EaseOut))
-            libraryOpen = false
-        }
+        scope.launch { pagerState.animateScrollToPage(index) }
     }
 
-    BackHandler(enabled = libraryOpen) { goTo(if (pagerState.currentPage == 0) 0 else 2) }
+    BackHandler(enabled = pagerState.currentPage != 0) { goTo(0) }
 
-    // Klawiatura i kursor tylko wtedy, gdy Szukaj naprawdę stoi na wierzchu —
-    // nie w trakcie przewijania, gdy strona bywa chwilowo współwidoczna.
-    val searchIsActive by remember {
+    // Znacznik w pasku jedzie razem z palcem, nie dopiero po puszczeniu strony.
+    val markerPosition by remember {
         derivedStateOf {
-            !libraryOpen &&
-                pagerState.currentPage == 1 &&
-                pagerState.targetPage == 1 &&
-                !pagerState.isScrollInProgress
+            (pagerState.currentPage + pagerState.currentPageOffsetFraction)
+                .coerceIn(0f, (kadrTabs.size - 1).toFloat())
         }
-    }
-
-    // Wyjście z Szukaj oddaje fokus, żeby pager nie był ciągnięty z powrotem.
-    LaunchedEffect(searchIsActive) {
-        if (!searchIsActive) focusManager.clearFocus(force = true)
     }
 
     Box(modifier = Modifier.fillMaxSize().background(ColorBackground)) {
         HorizontalPager(
             state                   = pagerState,
-            modifier                = Modifier
-                .fillMaxSize()
-                .zIndex(if (libraryOnTop) 0f else 1f)
-                .graphicsLayer { translationX = pagerSlide.value * size.width },
-            userScrollEnabled       = !libraryOpen,
-            beyondViewportPageCount = 0,   // Szukaj nie może być prekomponowany — jego pole
-                                           // tekstowe odzyskuje fokus i ściąga pager do siebie
+            modifier                = Modifier.fillMaxSize(),
+            // Zbiór skomponowany z góry — pierwsze przesunięcie bez szarpnięcia.
+            // Bezpieczne, bo jego pole szukania nie łapie fokusu samo.
+            beyondViewportPageCount = 1,
             flingBehavior           = PagerDefaults.flingBehavior(
                 state                   = pagerState,
                 snapPositionalThreshold = 0.15f
@@ -369,35 +313,21 @@ private fun TabsScreen(
                     onLibraryClick  = { goTo(1) },
                     viewModel       = seriesViewModel
                 )
-                1 -> SearchScreen(
-                    onSeriesClick = onSeriesClick,
-                    onSeriesPlay  = onSeriesPlay,
-                    autoFocus     = searchIsActive,
-                    viewModel     = seriesViewModel
+                1 -> LibraryScreen(
+                    onSeriesClick   = onSeriesClick,
+                    onSeriesPlay    = onSeriesPlay,
+                    onSettingsClick = onSettingsClick,
+                    active          = pagerState.currentPage == 1,
+                    viewModel       = seriesViewModel
                 )
             }
         }
 
-        AnimatedVisibility(
-            visible  = libraryOpen,
-            enter    = slideInVertically(tween(K.ENTER, easing = K.EaseOut)) { it },
-            // Zbiór nigdy nie odjeżdża sam — znika dopiero pod przykrywającą go
-            // stroną pagera, więc animacja wyjścia byłaby tylko migotaniem.
-            exit     = ExitTransition.None,
-            modifier = Modifier.fillMaxSize().zIndex(if (libraryOnTop) 1f else 0f)
-        ) {
-            LibraryScreen(
-                onSeriesClick   = onSeriesClick,
-                onSeriesPlay    = onSeriesPlay,
-                onSettingsClick = onSettingsClick,
-                viewModel       = seriesViewModel
-            )
-        }
-
         KadrNavBar(
-            selected = selected,
-            onSelect = ::goTo,
-            modifier = Modifier.align(Alignment.BottomCenter).zIndex(2f)
+            selected       = pagerState.currentPage,
+            markerPosition = markerPosition,
+            onSelect       = ::goTo,
+            modifier       = Modifier.align(Alignment.BottomCenter)
         )
     }
 }
@@ -405,11 +335,12 @@ private fun TabsScreen(
 /**
  * Pasek nawigacji — pełna szerokość, płaski, z włoskiem u góry. Aktywną pozycję
  * znaczy odcinek akcentu leżący DOKŁADNIE na tym włosku i przesuwający się
- * między polami. Bez pływających pigułek, bez szkła, bez cieni.
+ * między polami razem ze stroną pagera. Bez pływających pigułek, bez szkła, bez cieni.
  */
 @Composable
 private fun KadrNavBar(
     selected: Int,
+    markerPosition: Float,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -419,11 +350,7 @@ private fun KadrNavBar(
             .background(ColorBackground)
     ) {
         val slotWidth = maxWidth / kadrTabs.size
-        val markerX by animateDpAsState(
-            targetValue   = slotWidth * selected,
-            animationSpec = tween(K.ENTER, easing = K.EaseOut),
-            label         = "navMarker"
-        )
+        val markerX   = slotWidth * markerPosition
 
         Column(Modifier.fillMaxWidth()) {
             Box(Modifier.fillMaxWidth().height(1.dp).background(ColorHairline)) {

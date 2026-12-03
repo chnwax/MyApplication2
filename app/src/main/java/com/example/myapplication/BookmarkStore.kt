@@ -7,8 +7,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Persists bookmarked anime (series name → MAL ID mapping + cached JikanAnimeInfo).
- * Stored in SharedPreferences as JSON so no extra dependencies are needed.
+ * Persists two independent things in SharedPreferences (JSON, no extra deps):
+ *  - bookmarks: the ordered "Moja lista" set of series names,
+ *  - MAL links: series name → MAL ID + cached JikanAnimeInfo. Any series can be
+ *    linked (automatically or by hand), bookmarked or not.
  */
 class BookmarkStore(private val context: Context) {
 
@@ -16,7 +18,7 @@ class BookmarkStore(private val context: Context) {
         context.getSharedPreferences("anime_bookmarks", Context.MODE_PRIVATE)
     }
 
-    // ── Public API ────────────────────────────────────────────────────────────
+    // ── Bookmarks ─────────────────────────────────────────────────────────────
 
     /** Returns all bookmarked series names (ordered by insertion). */
     fun getBookmarkedNames(): List<String> {
@@ -27,62 +29,88 @@ class BookmarkStore(private val context: Context) {
         } catch (_: Exception) { emptyList() }
     }
 
-    /** Returns the cached JikanAnimeInfo for [seriesName], or null if not bookmarked / no cache. */
+    fun isBookmarked(seriesName: String): Boolean =
+        getBookmarkedNames().contains(seriesName)
+
+    /** Adds [seriesName] to the bookmarks. Idempotent. */
+    suspend fun addBookmark(seriesName: String) = withContext(Dispatchers.IO) {
+        val order = getBookmarkedNames().toMutableList()
+        if (order.contains(seriesName)) return@withContext
+        order.add(seriesName)
+        prefs.edit().putString(KEY_ORDER, JSONArray(order).toString()).apply()
+    }
+
+    /** Removes [seriesName] from the bookmarks. The MAL link stays. */
+    suspend fun removeBookmark(seriesName: String) = withContext(Dispatchers.IO) {
+        val order = getBookmarkedNames().toMutableList().also { it.remove(seriesName) }
+        prefs.edit().putString(KEY_ORDER, JSONArray(order).toString()).apply()
+    }
+
+    // ── MAL links ─────────────────────────────────────────────────────────────
+
+    /** Returns the cached JikanAnimeInfo for [seriesName], or null if not linked. */
     fun getInfo(seriesName: String): JikanAnimeInfo? {
+        if (getMalId(seriesName) == null) return null
         val raw = prefs.getString(infoKey(seriesName), null) ?: return null
         return try { parseInfo(JSONObject(raw)) } catch (_: Exception) { null }
     }
 
     /** Returns the MAL ID linked to this series, or null. */
     fun getMalId(seriesName: String): Int? {
+        // 0 = old "bookmark without MAL" entries — those count as unlinked.
         val id = prefs.getInt(malIdKey(seriesName), -1)
-        return if (id == -1) null else id
+        return if (id <= 0) null else id
     }
 
-    fun isBookmarked(seriesName: String): Boolean =
-        getBookmarkedNames().contains(seriesName)
+    /** Every linked series with its cached info. */
+    fun allLinks(): Map<String, JikanAnimeInfo> =
+        prefs.all.keys
+            .filter { it.startsWith(MALID_PREFIX) }
+            .map { it.removePrefix(MALID_PREFIX) }
+            .mapNotNull { name -> getInfo(name)?.let { name to it } }
+            .toMap()
 
-    /**
-     * Adds a bookmark, linking [seriesName] to the given [info].
-     * Safe to call multiple times (idempotent by seriesName).
-     */
-    suspend fun addBookmark(seriesName: String, info: JikanAnimeInfo) =
+    /** True when the user picked (or removed) the link by hand — auto-linking keeps off. */
+    fun isManual(seriesName: String): Boolean =
+        prefs.getBoolean(manualKey(seriesName), false)
+
+    suspend fun setLink(seriesName: String, info: JikanAnimeInfo, manual: Boolean) =
         withContext(Dispatchers.IO) {
-            val order = getBookmarkedNames().toMutableList()
-            if (!order.contains(seriesName)) order.add(seriesName)
             prefs.edit()
-                .putString(KEY_ORDER, JSONArray(order).toString())
                 .putInt(malIdKey(seriesName), info.malId)
                 .putString(infoKey(seriesName), serializeInfo(info))
+                .putBoolean(manualKey(seriesName), manual)
+                .remove(noMatchKey(seriesName))
                 .apply()
         }
 
-    /** Removes bookmark for [seriesName]. */
-    suspend fun removeBookmark(seriesName: String) = withContext(Dispatchers.IO) {
-        val order = getBookmarkedNames().toMutableList().also { it.remove(seriesName) }
+    /** Drops the link by hand: the series stays unlinked until the user links it again. */
+    suspend fun unlink(seriesName: String) = withContext(Dispatchers.IO) {
         prefs.edit()
-            .putString(KEY_ORDER, JSONArray(order).toString())
             .remove(malIdKey(seriesName))
             .remove(infoKey(seriesName))
+            .putBoolean(manualKey(seriesName), true)
             .apply()
     }
 
-    /** Caches JikanAnimeInfo for any series (no bookmark entry needed). */
-    suspend fun cacheHeroInfo(seriesName: String, info: JikanAnimeInfo) = withContext(Dispatchers.IO) {
-        prefs.edit().putString(infoKey(seriesName), serializeInfo(info)).apply()
+    /** Auto-linking found nothing — remember when, so it isn't retried on every start. */
+    suspend fun markNoMatch(seriesName: String) = withContext(Dispatchers.IO) {
+        prefs.edit().putLong(noMatchKey(seriesName), System.currentTimeMillis()).apply()
     }
 
-    /** Updates the cached JikanAnimeInfo for an already-bookmarked series. */
-    suspend fun updateInfo(seriesName: String, info: JikanAnimeInfo) = withContext(Dispatchers.IO) {
-        prefs.edit()
-            .putInt(malIdKey(seriesName), info.malId)
-            .putString(infoKey(seriesName), serializeInfo(info))
-            .apply()
+    fun noMatchSince(seriesName: String): Long? =
+        prefs.getLong(noMatchKey(seriesName), -1L).takeIf { it > 0 }
+
+    /** Cached info predates the current format (no year / alternative titles) — worth a refetch. */
+    fun isInfoOutdated(seriesName: String): Boolean {
+        val raw = prefs.getString(infoKey(seriesName), null) ?: return false
+        return try { JSONObject(raw).optInt("v", 1) < INFO_VERSION } catch (_: Exception) { true }
     }
 
     // ── Serialization ─────────────────────────────────────────────────────────
 
     private fun serializeInfo(info: JikanAnimeInfo): String = JSONObject().apply {
+        put("v",            INFO_VERSION)
         put("malId",        info.malId)
         put("title",        info.title)
         putOpt("titleEnglish", info.titleEnglish)
@@ -93,10 +121,11 @@ class BookmarkStore(private val context: Context) {
         putOpt("episodes",  info.episodes)
         putOpt("imageUrl",  info.imageUrl)
         putOpt("year",      info.year)
+        put("altTitles",    JSONArray(info.altTitles))
     }.toString()
 
     private fun parseInfo(obj: JSONObject): JikanAnimeInfo {
-        val genres = obj.optJSONArray("genres")?.let { arr ->
+        fun strings(key: String) = obj.optJSONArray(key)?.let { arr ->
             (0 until arr.length()).map { arr.getString(it) }
         } ?: emptyList()
         return JikanAnimeInfo(
@@ -105,20 +134,25 @@ class BookmarkStore(private val context: Context) {
             titleEnglish = obj.optString("titleEnglish").takeIf { it.isNotBlank() },
             score        = obj.optDouble("score").takeIf { !it.isNaN() && it > 0 },
             synopsis     = obj.optString("synopsis").takeIf { it.isNotBlank() },
-            genres       = genres,
+            genres       = strings("genres"),
             status       = obj.optString("status").takeIf { it.isNotBlank() },
             episodes     = obj.optInt("episodes").takeIf { it > 0 },
             imageUrl     = obj.optString("imageUrl").takeIf { it.isNotBlank() },
-            year         = obj.optInt("year").takeIf { it > 0 }
+            year         = obj.optInt("year").takeIf { it > 0 },
+            altTitles    = strings("altTitles")
         )
     }
 
     // ── Keys ──────────────────────────────────────────────────────────────────
 
-    private fun infoKey(name: String)  = "info::$name"
-    private fun malIdKey(name: String) = "malid::$name"
+    private fun infoKey(name: String)    = "info::$name"
+    private fun malIdKey(name: String)   = "$MALID_PREFIX$name"
+    private fun manualKey(name: String)  = "malmanual::$name"
+    private fun noMatchKey(name: String) = "malnone::$name"
 
     companion object {
-        private const val KEY_ORDER = "bookmark_order"
+        private const val KEY_ORDER    = "bookmark_order"
+        private const val MALID_PREFIX = "malid::"
+        private const val INFO_VERSION = 2
     }
 }

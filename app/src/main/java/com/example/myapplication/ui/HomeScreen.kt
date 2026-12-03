@@ -24,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.outlined.FormatListNumbered
+import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -36,9 +37,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.myapplication.AnimeSeriesInfo
@@ -80,8 +85,15 @@ fun HomeScreen(
 
     LaunchedEffect(Unit) { viewModel.retryMissingImages() }
 
-    val heroSeries = remember(state.series, progress.lastSeries) {
-        state.series.find { it.name == progress.lastSeries } ?: state.series.firstOrNull()
+    // Ostatnio oglądana — chyba że już skończona; wtedy pierwsza zaczęta.
+    // Skończona seria w bloku „wznów" proponowałaby odcinek, którego nie ma.
+    val heroSeries = remember(state.series, progress.lastSeries, progress.series) {
+        val last = state.series.find { it.name == progress.lastSeries }
+        if (last != null && !seriesStat(last, progress.series[last.name]).finished) last
+        else state.series.firstOrNull {
+            val st = seriesStat(it, progress.series[it.name])
+            st.started && !st.finished
+        } ?: last ?: state.series.firstOrNull()
     }
     LaunchedEffect(heroSeries?.name) { heroSeries?.let { viewModel.loadHeroInfo(it.name) } }
 
@@ -90,12 +102,24 @@ fun HomeScreen(
         state.series.filter { s ->
             if (s.name == heroSeries?.name) return@filter false
             val sp = progress.series[s.name] ?: return@filter false
-            val first = sp.episodes["0"]
+            if (seriesStat(s, sp).finished) return@filter false
+            val eps = realEpisodes(sp, s.episodeCount)
+            val first = eps["0"]
             val qualifies = (first?.time ?: 0.0) >= 300.0 || first?.watched == true
             if (!qualifies) return@filter false
-            val lastDone = sp.episodes[sp.lastEp.toString()]?.watched == true
-            sp.episodes.values.any { it.time > 0.0 && !it.watched } || !lastDone
+            val lastDone = eps[sp.lastEp.toString()]?.watched == true
+            eps.values.any { it.time > 0.0 && !it.watched } || !lastDone
         }
+    }
+
+    // Z półki — nietknięte serie, losowane raz na dzień (stała kolejność przez
+    // cały dzień, więc odświeżenie ekranu nie tasuje rzędu pod palcem).
+    val shelf = remember(state.series, progress.series, heroSeries) {
+        val day = java.time.LocalDate.now().toEpochDay()
+        state.series
+            .filter { it.name != heroSeries?.name && !seriesStat(it, progress.series[it.name]).started }
+            .shuffled(kotlin.random.Random(day))
+            .take(8)
     }
 
     // Ostatnio oglądane — z lokalnego dziennika, tylko serie nadal w bibliotece.
@@ -109,6 +133,7 @@ fun HomeScreen(
     }
 
     val bottomInset = navBarInset()
+    val heroArt = heroSeries?.let { heroBanner ?: imageUrls[it.name] }
 
     Box(Modifier.fillMaxSize().background(ColorBackground)) {
         LazyColumn(
@@ -120,7 +145,7 @@ fun HomeScreen(
                 if (heroSeries != null) {
                     ResumeBlock(
                         series       = heroSeries,
-                        artPath      = heroBanner ?: imageUrls[heroSeries.name],
+                        artPath      = heroArt,
                         offsetX      = offsetX,
                         offsetY      = offsetY,
                         adjustMode   = adjustMode,
@@ -158,7 +183,6 @@ fun HomeScreen(
                         Spacer(Modifier.height(K.section))
                         SectionLabel(
                             text     = "W toku",
-                            index    = "02",
                             trailing = inProgress.size.toString(),
                             modifier = Modifier.padding(horizontal = K.gutter)
                         )
@@ -199,7 +223,6 @@ fun HomeScreen(
                         Spacer(Modifier.height(K.section))
                         SectionLabel(
                             text            = "Ostatnio",
-                            index           = "03",
                             trailing        = "Historia",
                             onTrailingClick = onHistoryClick,
                             modifier        = Modifier.padding(horizontal = K.gutter)
@@ -213,6 +236,8 @@ fun HomeScreen(
                     val ep = sp?.episodes?.get(entry.epIndex.toString())
                     HistoryRow(
                         title      = entry.series,
+                        posterPath = imageUrls[entry.series],
+                        showPoster = true,
                         epNumber   = entry.epIndex + 1,
                         whenLabel  = relativeTimePl(entry.at),
                         progress   = ep?.percentWatched ?: 0f,
@@ -223,7 +248,39 @@ fun HomeScreen(
                 }
             }
 
-            // ── 04 · ZBIÓR ────────────────────────────────────────────────────
+            // ── 04 · Z PÓŁKI ──────────────────────────────────────────────────
+            if (shelf.isNotEmpty()) {
+                item(key = "shelf_head") {
+                    Column {
+                        Spacer(Modifier.height(K.section))
+                        SectionLabel(
+                            text            = "Z półki",
+                            trailing        = "Cały zbiór",
+                            onTrailingClick = onLibraryClick,
+                            modifier        = Modifier.padding(horizontal = K.gutter)
+                        )
+                        Spacer(Modifier.height(K.s4))
+                    }
+                }
+                item(key = "shelf_row") {
+                    LazyRow(
+                        contentPadding        = PaddingValues(horizontal = K.gutter),
+                        horizontalArrangement = Arrangement.spacedBy(K.s3)
+                    ) {
+                        items(shelf, key = { "shelf_${it.name}" }) { series ->
+                            PosterTile(
+                                series     = series,
+                                posterPath = imageUrls[series.name],
+                                stat       = seriesStat(series, progress.series[series.name]),
+                                modifier   = Modifier.width(112.dp),
+                                onClick    = { onSeriesClick(series.name) }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // ── 05 · ZBIÓR ────────────────────────────────────────────────────
             item(key = "library_jump") {
                 Column {
                     Spacer(Modifier.height(K.section))
@@ -236,7 +293,10 @@ fun HomeScreen(
                             .padding(horizontal = K.gutter),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("04", style = T.label, color = ColorAccent)
+                        Icon(
+                            Icons.Outlined.GridView, null,
+                            tint = ColorAccent, modifier = Modifier.size(18.dp)
+                        )
                         Spacer(Modifier.width(K.s3))
                         Column(Modifier.weight(1f)) {
                             Text("ZBIÓR", style = T.label, color = ColorTextPrimary)
@@ -318,8 +378,9 @@ private fun ResumeBlock(
     onSettings: () -> Unit
 ) {
     val screenH = LocalConfiguration.current.screenHeightDp
-    val artH    = (screenH * 0.50f).dp.coerceIn(300.dp, 460.dp)
+    val artH    = (screenH * 0.62f).dp.coerceIn(340.dp, 560.dp)
     val statusH = statusBarInset()
+    val density = LocalDensity.current
 
     // Gest kadrowania żyje w pointerInput(Unit), więc jego ciało nigdy się nie
     // restartuje i zamraża wartości z pierwszej kompozycji. Każde zdarzenie
@@ -340,6 +401,7 @@ private fun ResumeBlock(
                 alignment          = BiasAlignment(offsetX * 2f - 1f, offsetY * 2f - 1f),
                 modifier           = Modifier
                     .fillMaxSize()
+                    .fadeOutBottom(from = 0.4f)
                     .then(
                         if (adjustMode) Modifier.pointerInput(Unit) {
                             detectDragGestures { change, drag ->
@@ -357,8 +419,29 @@ private fun ResumeBlock(
             )
             // Góra: przyciemnienie pod pasek stanu + wejście do ustawień.
             InkWash(height = statusH + 64.dp, alignment = Alignment.TopCenter, color = ColorBackground, strength = 0.75f)
-            // Dół: obraz wsiąka w papier.
-            InkWash(height = artH * 0.62f, color = ColorBackground, strength = 1f)
+            // Dół: sam obraz gaśnie (fadeOutBottom), a cień pod tytułem schodzi
+            // przy krawędzi do zera — kadr przechodzi w ekran bez kreski.
+            TextScrim(height = artH * 0.6f)
+
+            // Numer odcinka do wznowienia — sam kontur, czytelny z daleka,
+            // a nie zasłania kadru. Stoi u góry, więc nie zderza się z tytułem.
+            if (!adjustMode) {
+                Text(
+                    text     = "%02d".format(nextEp + 1),
+                    style    = T.display.copy(
+                        fontSize      = 112.sp,
+                        lineHeight    = 112.sp,
+                        letterSpacing = (-5).sp,
+                        fontWeight    = FontWeight(200),
+                        drawStyle     = Stroke(width = with(density) { 1.4.dp.toPx() })
+                    ),
+                    color    = ColorTextPrimary.copy(alpha = 0.62f),
+                    maxLines = 1,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = statusH + 52.dp, end = K.gutter)
+                )
+            }
 
             Row(
                 modifier = Modifier
@@ -412,12 +495,14 @@ private fun ResumeBlock(
                     }
                 }
                 Spacer(Modifier.height(K.s3))
-                Text(
+                AutoFitText(
                     text     = series.name,
-                    style    = T.display,
+                    style    = T.display.copy(
+                        fontSize = 44.sp, lineHeight = 45.sp, letterSpacing = (-1.9).sp,
+                        shadow = TitleShadow
+                    ),
                     color    = ColorTextPrimary,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis
+                    maxLines = 3
                 )
             }
         }

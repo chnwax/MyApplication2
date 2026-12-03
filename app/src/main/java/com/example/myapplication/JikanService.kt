@@ -11,6 +11,19 @@ import java.net.URL
 import javax.inject.Inject
 import javax.inject.Singleton
 
+sealed interface MalMatch {
+    data class Found(val info: JikanAnimeInfo) : MalMatch
+    /** Searched fine, nothing fits. */
+    data object None : MalMatch
+    /** Server / network down — try again later. */
+    data object Failed : MalMatch
+}
+
+/**
+ * MAL metadata. Goes through the Pi's `/api/jikan/...` routes, which forward to
+ * Tenrai (a drop-in Jikan-v4-schema MAL API — the public Jikan is gone) and
+ * fall back to AniList on the server side, so responses keep the Jikan shape.
+ */
 @Singleton
 class JikanService @Inject constructor(
     @ApplicationContext private val appContext: Context,
@@ -35,6 +48,11 @@ class JikanService @Inject constructor(
             }
         }
         throw last ?: IllegalStateException("readUrlWithRetry: all 3 attempts failed")
+    }
+
+    private companion object {
+        const val STRONG_MATCH = 0.85
+        const val WEAK_MATCH   = 0.6
     }
 
     private suspend fun baseUrl(): String = settingsStore.serverUrl.first()
@@ -87,20 +105,6 @@ class JikanService @Inject constructor(
         } catch (_: Exception) { null }
     }
 
-    suspend fun fetchImageUrl(animeName: String): String? = withContext(Dispatchers.IO) {
-        try {
-            val encoded = java.net.URLEncoder.encode(animeName, "UTF-8").replace("+", "%20")
-            val json    = readUrlWithRetry("${baseUrl()}/api/jikan/search?q=$encoded&limit=1", auth())
-            val data    = JSONObject(json).getJSONArray("data")
-            if (data.length() == 0) return@withContext null
-            data.getJSONObject(0)
-                .getJSONObject("images")
-                .getJSONObject("jpg")
-                .getString("large_image_url")
-                .takeIf { it.isNotBlank() }
-        } catch (_: Exception) { null }
-    }
-
     suspend fun searchAnime(query: String): List<JikanAnimeInfo> = withContext(Dispatchers.IO) {
         try {
             val encoded = java.net.URLEncoder.encode(query, "UTF-8").replace("+", "%20")
@@ -118,19 +122,60 @@ class JikanService @Inject constructor(
         } catch (_: Exception) { null }
     }
 
-    suspend fun fetchAnimeInfoByName(animeName: String): JikanAnimeInfo? = withContext(Dispatchers.IO) {
-        val direct = try {
-            val encoded = java.net.URLEncoder.encode(animeName, "UTF-8").replace("+", "%20")
-            val json    = readUrlWithRetry("${baseUrl()}/api/jikan/search?q=$encoded&limit=1", auth())
+    /**
+     * Automatic MAL match for a series folder name. MAL text search (Tenrai) is
+     * tried first and its candidates are ranked by title similarity (MAL's own
+     * order often puts a movie or a sequel first). When nothing is close enough,
+     * AniList's fuzzy search supplies the MAL ID — it also catches glued folder
+     * names like "marriagetoxin" that MAL search misses entirely.
+     */
+    suspend fun autoMatch(seriesName: String): MalMatch = withContext(Dispatchers.IO) {
+        val query = TitleMatch.cleanSeriesName(seriesName)
+        val candidates: List<JSONObject>? = try {
+            val encoded = java.net.URLEncoder.encode(query, "UTF-8").replace("+", "%20")
+            val json    = readUrlWithRetry("${baseUrl()}/api/jikan/search?q=$encoded&limit=10", auth())
             val data    = JSONObject(json).getJSONArray("data")
-            if (data.length() == 0) null else parseAnimeInfo(data.getJSONObject(0))
+            (0 until data.length()).map { data.getJSONObject(it) }
         } catch (_: Exception) { null }
-        if (direct != null) return@withContext direct
-        // Fallback: MAL-owe wyszukiwanie tekstowe gubi część tytułów (np. sklejone
-        // jednowyrazowe nazwy folderów jak "marriagetoxin"), mimo że anime jest na
-        // MAL — AniList znajduje je i daje idMal, a pobranie z Jikan po ID działa.
-        val malId = fetchMalIdViaAniList(animeName) ?: return@withContext null
-        fetchAnimeInfo(malId)
+
+        val ranked = candidates.orEmpty()
+            .map { it to TitleMatch.bestSimilarity(query, titlesOf(it)) + typeBonus(it) }
+            .maxByOrNull { it.second }
+        if (ranked != null && ranked.second >= STRONG_MATCH) {
+            return@withContext MalMatch.Found(parseAnimeInfo(ranked.first))
+        }
+
+        val malId = fetchMalIdViaAniList(query)
+        if (malId != null) {
+            val info = candidates?.firstOrNull { it.optInt("mal_id") == malId }?.let(::parseAnimeInfo)
+                ?: fetchAnimeInfo(malId)
+            if (info != null) return@withContext MalMatch.Found(info)
+        }
+
+        when {
+            ranked != null && ranked.second >= WEAK_MATCH -> MalMatch.Found(parseAnimeInfo(ranked.first))
+            candidates == null                            -> MalMatch.Failed
+            else                                          -> MalMatch.None
+        }
+    }
+
+    private fun titlesOf(obj: JSONObject): List<String> = buildList {
+        add(obj.optString("title"))
+        add(obj.optString("title_english"))
+        add(obj.optString("title_japanese"))
+        obj.optJSONArray("title_synonyms")?.let { arr ->
+            for (i in 0 until arr.length()) add(arr.optString(i))
+        }
+        obj.optJSONArray("titles")?.let { arr ->
+            for (i in 0 until arr.length()) add(arr.optJSONObject(i)?.optString("title").orEmpty())
+        }
+    }.filter { it.isNotBlank() && it != "null" }.distinct()
+
+    // Folders hold episodes, so a TV entry beats a same-named movie or recap.
+    private fun typeBonus(obj: JSONObject): Double = when (obj.optString("type")) {
+        "TV"                         -> 0.04
+        "Movie", "Music", "PV", "CM" -> -0.04
+        else                         -> 0.0
     }
 
     private suspend fun fetchMalIdViaAniList(animeName: String): Int? = withContext(Dispatchers.IO) {
@@ -173,6 +218,7 @@ class JikanService @Inject constructor(
             ?: obj.optJSONObject("aired")
                 ?.optJSONObject("prop")?.optJSONObject("from")
                 ?.optInt("year")?.takeIf { it > 0 }
+        val main = listOf(obj.optString("title"), obj.optString("title_english"))
         return JikanAnimeInfo(
             malId        = obj.getInt("mal_id"),
             title        = obj.optString("title", ""),
@@ -183,7 +229,8 @@ class JikanService @Inject constructor(
             status       = obj.optString("status").takeIf { it.isNotBlank() },
             episodes     = obj.optInt("episodes").takeIf { it > 0 },
             imageUrl     = imageUrl,
-            year         = year
+            year         = year,
+            altTitles    = titlesOf(obj).filter { it !in main }
         )
     }
 }
