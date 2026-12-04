@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -7,21 +9,46 @@ plugins {
     kotlin("plugin.serialization") version "2.3.21"
 }
 
+// Klucze API: lokalnie z local.properties (poza gitem), w GitHub Actions ze zmiennych środowiskowych (Secrets).
+val localProps = Properties().apply {
+    rootProject.file("local.properties").takeIf { it.exists() }?.reader(Charsets.UTF_8)?.use { load(it) }
+}
+fun secret(name: String): String =
+    localProps.getProperty(name) ?: providers.environmentVariable(name).orNull ?: ""
+
+// versionCode = liczba commitów na HEAD, liczona tak samo lokalnie i w GitHub Actions.
+// Każdy push na main daje więc wyższy numer, a aplikacja porównuje go z tagiem releasu v<versionCode>.
+val gitCommitCount: Int = runCatching {
+    providers.exec { commandLine("git", "rev-list", "--count", "HEAD") }
+        .standardOutput.asText.get().trim().toInt()
+}.getOrElse {
+    logger.warn("versionCode: nie udało się policzyć commitów (git w PATH?), używam 1")
+    1
+}
+
 android {
     namespace = "com.example.myapplication"
     compileSdk = 36
+
+    signingConfigs {
+        // W CI podpisujemy tym samym kluczem debug co na tym PC (sekret DEBUG_KEYSTORE_B64),
+        // żeby APK z GitHuba instalował się jako aktualizacja obecnej aplikacji. Lokalnie bez zmian.
+        getByName("debug") {
+            providers.environmentVariable("CI_DEBUG_KEYSTORE").orNull?.let { storeFile = file(it) }
+        }
+    }
 
     defaultConfig {
         applicationId = "com.example.myapplication"
         minSdk = 31
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = gitCommitCount
+        versionName = "1.$gitCommitCount"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "DEFAULT_SERVER_URL", "\"http://192.168.0.164\"")
-        buildConfigField("String", "TMDB_API_KEY",   "\"***REMOVED***\"")
-        buildConfigField("String", "FANART_API_KEY", "\"***REMOVED***\"")
+        buildConfigField("String", "TMDB_API_KEY",   "\"${secret("TMDB_API_KEY")}\"")
+        buildConfigField("String", "FANART_API_KEY", "\"${secret("FANART_API_KEY")}\"")
     }
 
     buildTypes {

@@ -28,6 +28,8 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import android.widget.Toast
+import com.example.myapplication.update.UpdateUi
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
@@ -584,6 +586,24 @@ fun SettingsScreen(
                 ) {
                     Text("Wersja", color = ColorTextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                     Text(BuildConfig.VERSION_NAME, color = ColorTextMuted, fontSize = 13.sp)
+                }
+                GalleryDivider()
+                // Osobny wiersz: 5 tapnięć w „Wersja” nadal otwiera ukryty ekran.
+                val updateCtx = LocalContext.current
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            UpdateUi.checkNow(updateCtx) { msg ->
+                                Toast.makeText(updateCtx, msg, Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                        .padding(16.dp),
+                    verticalAlignment     = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Sprawdź aktualizacje", color = ColorTextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text("GitHub", color = ColorTextMuted, fontSize = 13.sp)
                 }
             }
 

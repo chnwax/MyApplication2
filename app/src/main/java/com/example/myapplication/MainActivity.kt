@@ -57,6 +57,8 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import com.example.myapplication.ui.*
+import com.example.myapplication.ui.UpdateDialog
+import com.example.myapplication.update.UpdateUi
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -88,8 +90,11 @@ class MainActivity : ComponentActivity() {
             val theme by settingsViewModel.selectedTheme.collectAsStateWithLifecycle()
             AnimeTheme(theme = theme) {
                 AppNavigation()
+                UpdateDialog()
             }
         }
+        // Nowsza wersja na GitHub Releases → okno „Dostępna aktualizacja” (raz na uruchomienie).
+        UpdateUi.checkOnStart(this)
     }
 
     override fun onStart() {
